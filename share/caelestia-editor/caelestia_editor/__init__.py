@@ -1,0 +1,1 @@
+"""Caelestia Screenshot Studio package."""

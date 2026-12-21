@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -u
+
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/caelestia"
+xdg_dir="$state_dir/swappy-xdg"
+theme_css="$state_dir/theme/swappy.css"
+gtk_css="$HOME/.config/gtk-3.0/gtk.css"
+preload_lib="$HOME/.local/lib/libswappy-resizable.so"
+
+mkdir -p "$xdg_dir/swappy" "$xdg_dir/gtk-3.0" "$HOME/Pictures/Screenshots"
+ln -sf "$HOME/.config/swappy/config" "$xdg_dir/swappy/config"
+
+if [ -f "$HOME/.config/gtk-3.0/settings.ini" ]; then
+  ln -sf "$HOME/.config/gtk-3.0/settings.ini" "$xdg_dir/gtk-3.0/settings.ini"
+fi
+
+{
+  if [ -f "$gtk_css" ]; then
+    printf '@import url("file://%s");\n' "$gtk_css"
+  fi
+  if [ -f "$theme_css" ]; then
+    printf '@import url("file://%s");\n' "$theme_css"
+  fi
+} > "$xdg_dir/gtk-3.0/gtk.css"
+
+file_arg=""
+no_toast=0
+args=()
+raw_args=("$@")
+tmp_stdin=""
+
+i=0
+while [ "$i" -lt "${#raw_args[@]}" ]; do
+  arg="${raw_args[$i]}"
+  case "$arg" in
+    --no-toast)
+      no_toast=1
+      ;;
+    -f|--file)
+      args+=("$arg")
+      next=$((i + 1))
+      if [ "$next" -lt "${#raw_args[@]}" ]; then
+        file_arg="${raw_args[$next]}"
+        if [ "$file_arg" = "-" ]; then
+          tmp_stdin=$(mktemp --suffix=.png /tmp/caelestia-swappy-XXXXXX)
+          cat > "$tmp_stdin"
+          args+=("$tmp_stdin")
+          file_arg="$tmp_stdin"
+        else
+          args+=("$file_arg")
+        fi
+        i="$next"
+      fi
+      ;;
+    --file=*)
+      file_arg="${arg#--file=}"
+      if [ "$file_arg" = "-" ]; then
+        tmp_stdin=$(mktemp --suffix=.png /tmp/caelestia-swappy-XXXXXX)
+        cat > "$tmp_stdin"
+        args+=("--file=$tmp_stdin")
+        file_arg="$tmp_stdin"
+      else
+        args+=("$arg")
+      fi
+      ;;
+    *)
+      args+=("$arg")
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+if [ "$no_toast" -eq 0 ] && [ -n "$file_arg" ] && [ -f "$file_arg" ]; then
+  wl-copy --type image/png < "$file_arg" >/dev/null 2>&1
+  caelestia shell toaster info "Screenshot" "Copied to clipboard" "content_copy" >/dev/null 2>&1 || true
+fi
+
+if [ -f "$preload_lib" ]; then
+  export LD_PRELOAD="${preload_lib}${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+export XDG_CONFIG_HOME="$xdg_dir"
+
+if [ -n "$tmp_stdin" ]; then
+  trap 'rm -f "$tmp_stdin"' EXIT
+  /usr/bin/swappy "${args[@]}"
+else
+  exec /usr/bin/swappy "${args[@]}"
+fi

@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Index apps, folders, and files into pre-resolved Fuzzel cache for instant Spotlight launch."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio  # noqa: E402
+
+CACHE_DIR = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache")) / "caelestia" / "spotlight"
+STATE_DIR = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "caelestia"
+PAYLOAD_PATH = CACHE_DIR / "payload.txt"
+ACTIONS_PATH = CACHE_DIR / "actions.tsv"
+ICON_MAP_PATH = CACHE_DIR / "icon-map.json"
+INDEX_LOCK_PATH = Path(os.getenv("XDG_RUNTIME_DIR", "/tmp")) / "filesearch-index.lock"
+FRECENCY_PATH = STATE_DIR / "spotlight-frecency.json"
+
+ICON_SEARCH_ROOTS = [
+    "/usr/share/icons/Papirus-Dark/48x48",
+    "/usr/share/icons/Papirus-Dark/32x32",
+    "/usr/share/icons/Papirus-Dark/64x64",
+    "/usr/share/icons/Papirus-Dark/24x24",
+    os.path.expanduser("~/.local/share/icons/hicolor/scalable"),
+    os.path.expanduser("~/.local/share/icons/hicolor/48x48"),
+    os.path.expanduser("~/.local/share/icons/hicolor/128x128"),
+    os.path.expanduser("~/.local/share/icons/hicolor/256x256"),
+    "/usr/share/icons/hicolor/scalable",
+    "/usr/share/icons/hicolor/48x48",
+    "/usr/share/icons/hicolor/128x128",
+    "/usr/share/icons/hicolor/256x256",
+    "/usr/share/pixmaps",
+]
+
+SPECIAL_DIR_ICONS = {
+    "Documents": "folder-documents",
+    "Downloads": "folder-download",
+    "Pictures": "folder-pictures",
+    "Music": "folder-music",
+    "Videos": "folder-videos",
+}
+
+EXT_ICONS = {
+    ".pdf": "application-pdf",
+    ".png": "image-x-generic",
+    ".jpg": "image-x-generic",
+    ".jpeg": "image-x-generic",
+    ".webp": "image-x-generic",
+    ".gif": "image-x-generic",
+    ".bmp": "image-x-generic",
+    ".svg": "image-x-generic",
+    ".ico": "image-x-generic",
+    ".avif": "image-x-generic",
+    ".mp4": "video-x-generic",
+    ".mkv": "video-x-generic",
+    ".webm": "video-x-generic",
+    ".mov": "video-x-generic",
+    ".avi": "video-x-generic",
+    ".mp3": "audio-x-generic",
+    ".flac": "audio-x-generic",
+    ".wav": "audio-x-generic",
+    ".ogg": "audio-x-generic",
+    ".m4a": "audio-x-generic",
+    ".opus": "audio-x-generic",
+    ".zip": "application-x-archive",
+    ".tar": "application-x-archive",
+    ".gz": "application-x-archive",
+    ".xz": "application-x-archive",
+    ".zst": "application-x-archive",
+    ".7z": "application-x-archive",
+    ".rar": "application-x-archive",
+    ".bz2": "application-x-archive",
+    ".sh": "text-x-script",
+    ".bash": "text-x-script",
+    ".zsh": "text-x-script",
+    ".fish": "text-x-script",
+    ".py": "text-x-script",
+    ".lua": "text-x-script",
+    ".js": "text-x-script",
+    ".ts": "text-x-script",
+    ".jsx": "text-x-script",
+    ".tsx": "text-x-script",
+    ".rs": "text-x-script",
+    ".go": "text-x-script",
+    ".c": "text-x-script",
+    ".cpp": "text-x-script",
+    ".h": "text-x-script",
+    ".hpp": "text-x-script",
+    ".qml": "text-x-script",
+    ".md": "text-plain",
+    ".txt": "text-plain",
+    ".json": "text-plain",
+    ".toml": "text-plain",
+    ".yaml": "text-plain",
+    ".yml": "text-plain",
+    ".ini": "text-plain",
+    ".conf": "text-plain",
+    ".csv": "text-plain",
+    ".log": "text-plain",
+    ".xml": "text-plain",
+    ".html": "text-plain",
+    ".css": "text-plain",
+    ".appimage": "application-x-executable",
+}
+
+DESKTOP_FIELD_CODES = {"%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"}
+
+
+def sanitize(text: str) -> str:
+    return " ".join(text.replace("\t", " ").replace("\r", " ").replace("\n", " ").split())
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_json(path: Path, default: object) -> object:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def load_icon_map() -> dict[str, str]:
+    now = time.time()
+    try:
+        st = ICON_MAP_PATH.stat()
+        if now - st.st_mtime < 86400:
+            cached = load_json(ICON_MAP_PATH, {})
+            if isinstance(cached, dict) and cached:
+                return cached
+    except OSError:
+        pass
+
+    icon_map: dict[str, str] = {}
+    for base in ICON_SEARCH_ROOTS:
+        if not os.path.isdir(base):
+            continue
+        for root, _, files in os.walk(base):
+            for fn in files:
+                stem, ext = os.path.splitext(fn)
+                if ext.lower() in (".svg", ".png", ".xpm") and stem not in icon_map:
+                    icon_map[stem] = os.path.join(root, fn)
+    atomic_write_text(ICON_MAP_PATH, json.dumps(icon_map))
+    return icon_map
+
+
+def resolve_icon(name: str, icon_map: dict[str, str]) -> str:
+    if not name:
+        return ""
+    if os.path.isabs(name) and os.path.exists(name):
+        return name
+    return icon_map.get(name, name)
+
+
+def frecency_score(store: dict[str, object], key: str, now: float) -> float:
+    item = store.get(key)
+    if not isinstance(item, dict):
+        return 0.0
+    count = float(item.get("count", 0))
+    ts = float(item.get("ts", 0))
+    age_days = max(0.0, (now - ts) / 86400.0)
+    return count / (1.0 + age_days)
+
+
+def record_frecency(key: str) -> None:
+    store = load_json(FRECENCY_PATH, {})
+    if not isinstance(store, dict):
+        store = {}
+    prev = store.get(key)
+    count = int(prev.get("count", 0)) + 1 if isinstance(prev, dict) else 1
+    store[key] = {"count": count, "ts": time.time()}
+    atomic_write_text(FRECENCY_PATH, json.dumps(store, indent=2) + "\n")
+
+
+def format_dmenu_line(display: str, extra_match: str, icon: str) -> str:
+    col1 = display.replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+    col2 = sanitize(extra_match)
+    line = f"{col1}\t{col2}" if col2 else col1
+    if icon:
+        line += f"\0icon\x1f{icon}"
+    return line
+
+
+def collect_apps(icon_map: dict[str, str]) -> list[dict[str, object]]:
+    entries: list[dict[str, object]] = []
+    home_str = str(Path.home())
+    for app in Gio.AppInfo.get_all():
+        if not app.should_show():
+            continue
+
+        app_id = app.get_id() or ""
+        name = sanitize(app.get_name() or app_id)
+        if not name:
+            continue
+
+        generic = sanitize(app.get_generic_name() or "")
+        desc = sanitize(app.get_description() or "")
+        exe_name = Path(app.get_executable() or "").name
+        icon_obj = app.get_icon()
+        icon_name = icon_obj.to_string() if icon_obj else "application-x-executable"
+        icon = resolve_icon(icon_name, icon_map)
+
+        desktop_file = app.get_filename() if hasattr(app, "get_filename") else ""
+        is_terminal = app.get_boolean("Terminal") if hasattr(app, "get_boolean") else False
+        cmd_line = app.get_commandline() or ""
+        work_dir = (app.get_string("Path") if hasattr(app, "get_string") else "") or home_str
+
+        extra_parts: list[str] = []
+        name_lower = name.lower()
+        for candidate in (exe_name, generic, desc[:48], "app"):
+            c = sanitize(candidate)
+            if c and c.lower() not in name_lower:
+                extra_parts.append(c)
+
+        key = f"app:{app_id or name}"
+        if is_terminal:
+            tokens = [t.replace("\t", " ").replace("\n", "") for t in shlex.split(cmd_line) if t not in DESKTOP_FIELD_CODES]
+            action = "\t".join(["term", key, work_dir] + tokens) if tokens else f"gio\t{key}\t{desktop_file or app_id}"
+        elif desktop_file:
+            action = f"gio\t{key}\t{desktop_file}"
+        else:
+            action = f"gtk\t{key}\t{app_id}"
+
+        entries.append(
+            {
+                "kind": "app",
+                "key": key,
+                "sort_group": 0,
+                "depth": 0,
+                "name": name,
+                "dmenu": format_dmenu_line(f"{name}  ·  App", " ".join(extra_parts), icon),
+                "action": action.replace("\n", " "),
+            }
+        )
+    return entries
+
+
+def collect_files(home: Path, icon_map: dict[str, str]) -> list[dict[str, object]]:
+    raw_lines: list[str] = []
+    res = subprocess.run(
+        [
+            "fd",
+            "--type",
+            "f",
+            "--type",
+            "d",
+            "--exclude",
+            ".git",
+            "--exclude",
+            "node_modules",
+            "--exclude",
+            "__pycache__",
+            "--exclude",
+            ".venv",
+            "--exclude",
+            "venv",
+            "--exclude",
+            "target",
+            "--exclude",
+            "dist",
+            "--exclude",
+            "build",
+            ".",
+            str(home),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw_lines.extend(res.stdout.splitlines())
+
+    cfg_roots = [
+        str(p)
+        for p in (
+            home / ".config" / "caelestia",
+            home / ".config" / "hypr",
+            home / ".config" / "fuzzel",
+            home / ".local" / "bin",
+        )
+        if p.exists()
+    ]
+    if cfg_roots:
+        cfg_res = subprocess.run(
+            ["fd", "--type", "f", "--type", "d", "--exclude", "__pycache__", "."] + cfg_roots,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        raw_lines.extend(cfg_res.stdout.splitlines())
+
+    for dotfile in (".bashrc", ".bash_profile", ".gitconfig"):
+        p = home / dotfile
+        if p.is_file():
+            raw_lines.append(str(p))
+
+    seen: set[str] = set()
+    entries: list[dict[str, object]] = []
+
+    for raw in raw_lines:
+        if not raw or "\t" in raw or "\n" in raw:
+            continue
+        is_dir = raw.endswith("/")
+        clean = raw.rstrip("/")
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+
+        path = Path(clean)
+        try:
+            rel = path.relative_to(home)
+        except ValueError:
+            continue
+
+        depth = len(rel.parts)
+        parent_str = "~" if rel.parent == Path(".") else f"~/{rel.parent}"
+        display = f"{sanitize(path.name)}  ·  {sanitize(parent_str)}"
+        extra = f"{rel} folder" if is_dir else str(rel)
+
+        if is_dir:
+            icon_name = SPECIAL_DIR_ICONS[path.name] if (path.parent == home and path.name in SPECIAL_DIR_ICONS) else "folder"
+        else:
+            icon_name = EXT_ICONS.get(path.suffix.lower(), "text-x-generic")
+        icon = resolve_icon(icon_name, icon_map)
+
+        key = f"path:{clean}"
+        entries.append(
+            {
+                "kind": "dir" if is_dir else "file",
+                "key": key,
+                "sort_group": 1 if (is_dir and depth == 1) else 2,
+                "depth": depth,
+                "name": path.name,
+                "dmenu": format_dmenu_line(display, extra, icon),
+                "action": f"path\t{key}\t{clean}",
+            }
+        )
+    return entries
+
+
+def build_index() -> None:
+    home = Path.home()
+    now = time.time()
+    frecency = load_json(FRECENCY_PATH, {})
+    if not isinstance(frecency, dict):
+        frecency = {}
+
+    icon_map = load_icon_map()
+    entries = collect_apps(icon_map) + collect_files(home, icon_map)
+    entries.sort(
+        key=lambda e: (
+            -frecency_score(frecency, str(e["key"]), now),
+            int(e["sort_group"]),
+            int(e["depth"]),
+            0 if e["kind"] != "file" else 1,
+            str(e["name"]).lower(),
+        )
+    )
+
+    payload_text = "\n".join(str(e["dmenu"]) for e in entries)
+    actions_text = "\n".join(str(e["action"]) for e in entries) + "\n"
+
+    INDEX_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(INDEX_LOCK_PATH, "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        atomic_write_text(PAYLOAD_PATH, payload_text)
+        atomic_write_text(ACTIONS_PATH, actions_text)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--record", help="Record frecency key before rebuilding index")
+    args = parser.parse_args()
+
+    if args.record:
+        record_frecency(args.record)
+    build_index()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

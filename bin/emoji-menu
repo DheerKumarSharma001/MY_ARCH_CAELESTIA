@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Fast indexed Emoji, Kaomoji/Symbol & Nerd Icon backend for Caelestia EmojiOverlay."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HOME = Path.home()
+DATA_TXT = Path("/usr/lib/python3.14/site-packages/caelestia/data/emojis.txt")
+CACHE_PATH = Path(os.getenv("XDG_CACHE_HOME", HOME / ".cache")) / "caelestia/emoji-index.json"
+RECENT_PATH = Path(os.getenv("XDG_STATE_HOME", HOME / ".local/state")) / "caelestia/emoji-recent.json"
+MAX_RECENT = 45
+
+NERD_PREFIX_RE = re.compile(r"^nf-([a-z0-9]+)-(.+)$", re.IGNORECASE)
+
+
+def _atomic_write(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _find_emojis_file() -> Path | None:
+    if DATA_TXT.is_file():
+        return DATA_TXT
+    for p in Path("/usr/lib").glob("python*/site-packages/caelestia/data/emojis.txt"):
+        if p.is_file():
+            return p
+    local = HOME / ".local/share/caelestia/emojis.txt"
+    return local if local.is_file() else None
+
+
+def _is_nerd_glyph(glyph: str, rest: str) -> bool:
+    if rest.lower().startswith("nf-"):
+        return True
+    if not glyph:
+        return False
+    cp = ord(glyph[0])
+    # Private Use Areas (BMP + Supplementary PUA-A/B)
+    return (0xE000 <= cp <= 0xF8FF) or (0xF0000 <= cp <= 0x10FFFD)
+
+
+def _is_symbol_or_kaomoji(glyph: str, rest: str) -> bool:
+    if len(glyph) >= 2 and all(ord(ch) < 0x2B00 for ch in glyph):
+        return True
+    if any(ch in glyph for ch in ("¯", "ツ", "ง", "ﾛ", "┌", "┐", "└", "┘", "←", "↑", "→", "↓", "⇇", "⇉", "⇈", "⇊", "⬱", "⇶", "•", "「", "」", "↵", "°", "™", "®", "©", "—", "¿")):
+        return True
+    if len(glyph) == 1 and ord(glyph) < 0x2600:
+        return True
+    return False
+
+
+def _clean_label(glyph: str, rest: str, category: str) -> tuple[str, str]:
+    """Return (clean_title, subtle_meta) without raw keyword soup."""
+    if category == "icons":
+        m = NERD_PREFIX_RE.match(rest.strip())
+        if m:
+            pack, slug = m.group(1).upper(), m.group(2).replace("_", " ").replace("-", " ")
+            return slug.title(), f"Nerd Icon · {pack}"
+        clean = rest.strip()
+        return (clean[0].upper() + clean[1:]) if clean else "", "Nerd Icon"
+
+    # Strip leading ASCII emoticon tokens like ":)" or "8#" before readable label
+    tokens = rest.split()
+    cleaned_tokens: list[str] = []
+    for tok in tokens:
+        if not cleaned_tokens and any(c in tok for c in (":", ";", "=", "8#", ":-", ";-", "xD", "XD", "o/", "\\o")):
+            if len(tok) <= 5:
+                continue
+        cleaned_tokens.append(tok)
+    phrase = " ".join(cleaned_tokens) if cleaned_tokens else rest
+
+    # Take first 4-5 distinct words for concise clean title instead of repeating words
+    seen: list[str] = []
+    for w in phrase.replace(":", "").split():
+        wl = w.lower()
+        if wl not in {x.lower() for x in seen}:
+            seen.append(w)
+        if len(seen) >= 5:
+            break
+    title = " ".join(seen).strip() or rest
+    if title and title[0].islower():
+        title = title[0].upper() + title[1:]
+    cat_label = "Symbol / Kaomoji" if category == "symbols" else "Emoji"
+    return title, cat_label
+
+
+def load_index() -> list[dict[str, str]]:
+    src = _find_emojis_file()
+    if src is None:
+        return []
+    src_mtime = int(src.stat().st_mtime_ns)
+
+    if CACHE_PATH.is_file():
+        try:
+            cached = json.loads(CACHE_PATH.read_text("utf-8"))
+            if isinstance(cached, dict) and cached.get("mtime") == src_mtime and isinstance(cached.get("items"), list):
+                return cached["items"]
+        except Exception:
+            pass
+
+    items: list[dict[str, str]] = []
+    seen_glyphs: set[str] = set()
+    for raw in src.read_text("utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if not parts:
+            continue
+        glyph = parts[0]
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if glyph in seen_glyphs:
+            continue
+        seen_glyphs.add(glyph)
+
+        if _is_nerd_glyph(glyph, rest):
+            cat = "icons"
+        elif _is_symbol_or_kaomoji(glyph, rest):
+            cat = "symbols"
+        else:
+            cat = "emojis"
+
+        label, meta = _clean_label(glyph, rest, cat)
+        items.append(
+            {
+                "glyph": glyph,
+                "label": label,
+                "meta": meta,
+                "cat": cat,
+                "search": f"{glyph} {label} {rest}".lower(),
+                "_order": (0 if (cat == "emojis" and not label.startswith("Regional indicator")) else (1 if cat == "symbols" else (2 if cat == "emojis" else 3))),
+            }
+        )
+
+    items.sort(key=lambda x: x["_order"])
+    for it in items:
+        it.pop("_order", None)
+
+    _atomic_write(CACHE_PATH, {"mtime": src_mtime, "items": items})
+    return items
+
+
+def load_recent() -> list[str]:
+    if not RECENT_PATH.is_file():
+        return []
+    try:
+        data = json.loads(RECENT_PATH.read_text("utf-8"))
+        if isinstance(data, list):
+            return [str(x) for x in data if isinstance(x, str)][:MAX_RECENT]
+    except Exception:
+        pass
+    return []
+
+
+def push_recent(glyph: str) -> list[str]:
+    rec = [g for g in load_recent() if g != glyph]
+    rec.insert(0, glyph)
+    rec = rec[:MAX_RECENT]
+    _atomic_write(RECENT_PATH, rec)
+    return rec
+
+
+def list_payload() -> dict[str, object]:
+    return {
+        "items": load_index(),
+        "recent": load_recent(),
+    }
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] == "--list-json":
+        print(json.dumps(list_payload(), ensure_ascii=False, separators=(",", ":")))
+        return 0
+
+    if len(argv) >= 3 and argv[1] == "--copy":
+        glyph = argv[2]
+        subprocess.run(["wl-copy"], input=glyph, text=True, check=False)
+        rec = push_recent(glyph)
+        print(json.dumps({"copied": glyph, "recent": rec}, ensure_ascii=False))
+        return 0
+
+    subprocess.run(["pkill", "-x", "fuzzel"], stderr=subprocess.DEVNULL, check=False)
+    subprocess.run(["qs", "ipc", "-c", "caelestia", "call", "emoji", "toggle"], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

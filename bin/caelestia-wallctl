@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Unified wallpaper scanner, thumbnailer, mpvpaper controller & reboot restorer for Caelestia."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+JPG_EXTS = frozenset({".jpg", ".jpeg", ".jpe"})
+PNG_EXTS = frozenset({".png", ".apng"})
+GIF_EXTS = frozenset({".gif"})
+VIDEO_EXTS = frozenset(
+    {
+        ".mp4",
+        ".m4v",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".ogv",
+        ".flv",
+        ".wmv",
+        ".mpg",
+        ".mpeg",
+        ".m2ts",
+        ".gifv",
+    }
+)
+OTHER_IMAGE_EXTS = frozenset({".webp", ".avif", ".bmp", ".tiff", ".tif", ".jxl", ".pnm", ".svg", ".heic"})
+ALL_SUPPORTED_EXTS = JPG_EXTS | PNG_EXTS | GIF_EXTS | VIDEO_EXTS | OTHER_IMAGE_EXTS
+
+SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".github",
+        ".hg",
+        ".svn",
+        "__pycache__",
+        "node_modules",
+        ".cache",
+        "Screenshots",
+    }
+)
+
+STATE_DIR = Path.home() / ".local/state/caelestia/wallpaper"
+ACTIVE_JSON = STATE_DIR / "active.json"
+CAELESTIA_PATH_TXT = STATE_DIR / "path.txt"
+CACHE_DIR = Path.home() / ".cache/caelestia"
+THUMB_DIR = CACHE_DIR / "waypaper-thumbs"
+FRAME_DIR = CACHE_DIR / "waypaper-frames"
+MPV_SOCKET = "/tmp/mpv-socket-All"
+THUMB_SIZE = (440, 276)
+
+
+def classify_ext(ext: str) -> tuple[str, bool, bool]:
+    ext = ext.lower()
+    if ext in JPG_EXTS:
+        return "jpg", False, False
+    if ext in PNG_EXTS:
+        return "png", False, False
+    if ext in GIF_EXTS:
+        return "gif", False, True
+    if ext in VIDEO_EXTS:
+        return "mp4", True, True
+    return "other", False, False
+
+
+def media_cache_key(path: str, mtime_ns: int | None = None, size: int | None = None) -> str:
+    real = os.path.realpath(path)
+    if mtime_ns is None or size is None:
+        st = os.stat(real)
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+    raw = f"{real}:{mtime_ns}:{size}".encode("utf-8", "surrogateescape")
+    return hashlib.md5(raw, usedforsecurity=False).hexdigest()
+
+
+def wallpaper_roots() -> list[Path]:
+    roots: list[Path] = []
+    pic = Path.home() / "Pictures"
+    if pic.is_dir():
+        roots.append(pic)
+    vid_walls = Path.home() / "Videos/Wallpapers"
+    if vid_walls.is_dir():
+        roots.append(vid_walls)
+    env_dir = os.environ.get("CAELESTIA_WALLPAPERS_DIR")
+    if env_dir:
+        ep = Path(os.path.expanduser(env_dir))
+        if ep.is_dir() and ep not in roots:
+            roots.append(ep)
+    return roots
+
+
+def scan_entries() -> list[dict]:
+    items: list[dict] = []
+    seen_real: set[str] = set()
+    roots = wallpaper_roots()
+
+    def walk_dir(directory: Path, base: Path) -> None:
+        try:
+            with os.scandir(directory) as it:
+                for de in it:
+                    name = de.name
+                    if name in SKIP_DIRS or name.startswith("."):
+                        continue
+                    try:
+                        if de.is_dir(follow_symlinks=True):
+                            walk_dir(Path(de.path), base)
+                        elif de.is_file(follow_symlinks=True):
+                            ext = os.path.splitext(name)[1].lower()
+                            if ext not in ALL_SUPPORTED_EXTS:
+                                continue
+                            st = de.stat(follow_symlinks=True)
+                            if st.st_size <= 0:
+                                continue
+                            real = os.path.realpath(de.path)
+                            if real in seen_real:
+                                continue
+                            seen_real.add(real)
+                            fmt, is_vid, is_anim = classify_ext(ext)
+                            ck = media_cache_key(real, st.st_mtime_ns, st.st_size)
+                            thumb_file = THUMB_DIR / f"{ck}.jpg"
+                            thumb = str(thumb_file) if thumb_file.is_file() and thumb_file.stat().st_size > 0 else ""
+                            poster_file = FRAME_DIR / f"{ck}.png"
+                            poster = str(poster_file) if is_vid and poster_file.is_file() and poster_file.stat().st_size > 0 else ""
+                            try:
+                                rel = str(Path(de.path).relative_to(base))
+                            except ValueError:
+                                rel = name
+                            items.append(
+                                {
+                                    "path": de.path,
+                                    "name": name,
+                                    "relPath": rel,
+                                    "ext": ext.lstrip(".").upper(),
+                                    "format": fmt,
+                                    "isVideo": is_vid,
+                                    "isAnimated": is_anim,
+                                    "mtime": st.st_mtime_ns,
+                                    "size": st.st_size,
+                                    "cacheKey": ck,
+                                    "thumbPath": thumb,
+                                    "posterPath": poster,
+                                }
+                            )
+                    except OSError:
+                        continue
+        except OSError:
+            return
+
+    for r in roots:
+        walk_dir(r, r)
+
+    items.sort(key=lambda x: (-x["mtime"], x["name"].lower()))
+    return items
+
+
+def ensure_thumb(path: str) -> str:
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return ""
+    ext = os.path.splitext(real)[1].lower()
+    if ext == ".svg":
+        return real
+
+    THUMB_DIR.mkdir(parents=True, exist_ok=True)
+    ck = media_cache_key(real, st.st_mtime_ns, st.st_size)
+    out = THUMB_DIR / f"{ck}.jpg"
+    if out.is_file() and out.stat().st_size > 0:
+        return str(out)
+
+    _, is_vid, _ = classify_ext(ext)
+    tmp = THUMB_DIR / f".tmp-{ck}-{os.getpid()}.jpg"
+    try:
+        if is_vid:
+            if shutil.which("ffmpegthumbnailer"):
+                res = subprocess.run(
+                    ["ffmpegthumbnailer", "-i", real, "-o", str(tmp), "-s", "480", "-q", "8"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=12,
+                )
+                if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    os.replace(tmp, out)
+                    return str(out)
+            if shutil.which("ffmpeg"):
+                res = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        "00:00:01",
+                        "-i",
+                        real,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        f"scale={THUMB_SIZE[0]}:{THUMB_SIZE[1]}:force_original_aspect_ratio=increase,crop={THUMB_SIZE[0]}:{THUMB_SIZE[1]}",
+                        "-q:v",
+                        "4",
+                        str(tmp),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+                if res.returncode == 0 and tmp.is_file() and tmp.stat().st_size > 0:
+                    os.replace(tmp, out)
+                    return str(out)
+        else:
+            from PIL import Image, ImageOps
+
+            with Image.open(real) as im:
+                if ext in (".jpg", ".jpeg", ".jpe"):
+                    try:
+                        im.draft("RGB", (THUMB_SIZE[0] * 2, THUMB_SIZE[1] * 2))
+                    except Exception:
+                        pass
+                if getattr(im, "is_animated", False):
+                    try:
+                        im.seek(0)
+                    except EOFError:
+                        pass
+                im = ImageOps.exif_transpose(im)
+                if im.mode in ("RGBA", "LA", "PA"):
+                    bg = Image.new("RGB", im.size, (23, 18, 14))
+                    bg.paste(im.convert("RGB"), mask=im.split()[-1])
+                    rgb = bg
+                else:
+                    rgb = im.convert("RGB")
+                fitted = ImageOps.fit(rgb, THUMB_SIZE, Image.Resampling.BILINEAR)
+                fitted.save(tmp, "JPEG", quality=85)
+                os.replace(tmp, out)
+                return str(out)
+    except Exception:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    return ""
+
+
+def ensure_poster_frame(path: str) -> str:
+    real = os.path.realpath(path)
+    ext = os.path.splitext(real)[1].lower()
+    _, is_vid, is_anim = classify_ext(ext)
+    if not is_vid and not is_anim:
+        return real
+
+    FRAME_DIR.mkdir(parents=True, exist_ok=True)
+    ck = media_cache_key(real)
+    out = FRAME_DIR / f"{ck}.png"
+    if out.is_file() and out.stat().st_size > 0:
+        return str(out)
+
+    tmp = FRAME_DIR / f".tmp-{ck}-{os.getpid()}.png"
+    try:
+        if is_vid and shutil.which("ffmpeg"):
+            res = subprocess.run(
+                ["ffmpeg", "-y", "-ss", "00:00:01", "-i", real, "-frames:v", "1", str(tmp)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            if res.returncode != 0 or not tmp.is_file():
+                # Fallback to frame 0 for ultra-short clips
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", real, "-frames:v", "1", str(tmp)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+        else:
+            from PIL import Image
+
+            with Image.open(real) as im:
+                im.seek(0)
+                im.convert("RGB").save(tmp, "PNG")
+        if tmp.is_file() and tmp.stat().st_size > 0:
+            os.replace(tmp, out)
+            return str(out)
+    except Exception:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    return ""
+
+
+def read_active() -> dict:
+    if ACTIVE_JSON.is_file():
+        try:
+            return json.loads(ACTIVE_JSON.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def write_active(data: dict) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / f".active-{os.getpid()}.json"
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, ACTIVE_JSON)
+
+
+def is_mpvpaper_running() -> bool:
+    return subprocess.run(["pgrep", "-x", "mpvpaper"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def stop_mpvpaper() -> None:
+    mpv_send(["quit"])
+    subprocess.run(["pkill", "-TERM", "-x", "mpvpaper"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(6):
+        if not is_mpvpaper_running():
+            break
+        time.sleep(0.05)
+    if is_mpvpaper_running():
+        subprocess.run(["pkill", "-KILL", "-x", "mpvpaper"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    Path(MPV_SOCKET).unlink(missing_ok=True)
+
+
+def mpv_send(cmd: list) -> bool:
+    if not Path(MPV_SOCKET).exists():
+        return False
+    payload = (json.dumps({"command": cmd}) + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.8)
+            s.connect(MPV_SOCKET)
+            s.sendall(payload)
+        return True
+    except OSError:
+        return False
+
+
+def _mpv_get_path() -> str:
+    if not Path(MPV_SOCKET).exists():
+        return ""
+    payload = (json.dumps({"command": ["get_property", "path"]}) + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.3)
+            s.connect(MPV_SOCKET)
+            s.sendall(payload)
+            data = s.recv(4096).decode("utf-8", "replace").splitlines()
+            for line in data:
+                msg = json.loads(line)
+                if "data" in msg:
+                    return str(msg["data"])
+    except Exception:
+        pass
+    return ""
+
+
+def launch_mpvpaper(path: str, sound: bool = False, auto_pause: bool = True, restart: bool = False) -> None:
+    if not restart and is_mpvpaper_running():
+        cur = _mpv_get_path()
+        if cur and os.path.realpath(cur) == os.path.realpath(path):
+            mpv_send(["set_property", "pause", False])
+            return
+        if mpv_send(["loadfile", path]):
+            mpv_send(["set_property", "pause", False])
+            return
+
+    if is_mpvpaper_running():
+        stop_mpvpaper()
+        time.sleep(0.15)
+
+    mute_opt = "" if sound else "--mute=yes"
+    opts = " ".join(p for p in [f"input-ipc-server={MPV_SOCKET}", "loop", "panscan=1.0", mute_opt, "--background-color=#17120e"] if p)
+    cmd = ["mpvpaper", "--fork", "-l", "background"]
+    if auto_pause:
+        cmd.append("-p")
+    cmd.extend(["-o", opts, "*", path])
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def sync_caelestia_wallpaper(target_image: str, extra_args: list[str]) -> None:
+    subprocess.Popen(
+        ["caelestia", "wallpaper", "-f", target_image, *extra_args],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def cmd_scan() -> int:
+    items = scan_entries()
+    counts = {"all": len(items), "jpg": 0, "png": 0, "gif": 0, "mp4": 0, "other": 0}
+    for it in items:
+        counts[it["format"]] = counts.get(it["format"], 0) + 1
+    print(json.dumps({"items": items, "counts": counts}, separators=(",", ":")))
+    return 0
+
+
+def cmd_thumb(args: list[str]) -> int:
+    targets: list[str] = []
+    poster_targets: list[str] = []
+    if "--all-animated" in args:
+        for it in scan_entries():
+            if it["isAnimated"] and not it["thumbPath"]:
+                targets.append(it["path"])
+            if it["isVideo"] and not it.get("posterPath"):
+                poster_targets.append(it["path"])
+    else:
+        targets = [a for a in args if os.path.isfile(a)]
+
+    generated: dict[str, str] = {}
+    if targets:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for p, t in zip(targets, pool.map(ensure_thumb, targets)):
+                if t:
+                    generated[p] = t
+    if poster_targets:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(ensure_poster_frame, poster_targets))
+    print(json.dumps({"generated": generated, "posters": len(poster_targets)}, separators=(",", ":")))
+    return 0
+
+
+def _apply_media(path: str, extra: list[str] | None = None) -> dict:
+    extra = extra or []
+    prev = read_active()
+    sound = bool(prev.get("sound", False))
+    auto_pause = bool(prev.get("autoPause", True))
+    ext = os.path.splitext(path)[1].lower()
+    fmt, is_vid, is_anim = classify_ext(ext)
+
+    if is_vid or is_anim:
+        poster = ensure_poster_frame(path) or path
+        write_active(
+            {
+                "path": path,
+                "poster": poster,
+                "format": fmt,
+                "isVideo": True,
+                "sound": sound,
+                "autoPause": auto_pause,
+                "paused": False,
+            }
+        )
+        if is_mpvpaper_running():
+            stop_mpvpaper()
+        if poster and os.path.isfile(poster):
+            sync_caelestia_wallpaper(poster, extra)
+        return {"ok": True, "isVideo": True, "path": path, "poster": poster}
+
+    write_active(
+        {
+            "path": path,
+            "poster": path,
+            "format": fmt,
+            "isVideo": False,
+            "sound": sound,
+            "autoPause": auto_pause,
+            "paused": False,
+        }
+    )
+    if is_mpvpaper_running():
+        stop_mpvpaper()
+    sync_caelestia_wallpaper(path, extra)
+    return {"ok": True, "isVideo": False, "path": path, "poster": path}
+
+
+def _pick_fallback_wallpaper(exclude_path: str = "") -> str:
+    excl = os.path.realpath(exclude_path) if exclude_path else ""
+    preferred = Path.home() / "Pictures/Wallpapers/Animated/box.gif"
+    if preferred.is_file() and os.path.realpath(str(preferred)) != excl:
+        return str(preferred)
+    for item in scan_entries():
+        candidate = item.get("path", "")
+        if candidate and os.path.isfile(candidate) and os.path.realpath(candidate) != excl:
+            return candidate
+    return ""
+
+
+def cmd_apply(args: list[str]) -> int:
+    if not args:
+        print(json.dumps({"ok": False, "error": "Missing path"}))
+        return 1
+    path = os.path.expanduser(args[0])
+    extra = [a for a in args[1:] if a in ("--no-smart", "-N")]
+    if not os.path.isfile(path):
+        print(json.dumps({"ok": False, "error": f"File not found: {path}"}))
+        return 1
+
+    print(json.dumps(_apply_media(path, extra)))
+    return 0
+
+
+def cmd_restore() -> int:
+    if is_mpvpaper_running():
+        stop_mpvpaper()
+    active = read_active()
+    current_txt = CAELESTIA_PATH_TXT.read_text(encoding="utf-8").strip() if CAELESTIA_PATH_TXT.is_file() else ""
+    active_path = active.get("path", "")
+    if active.get("isVideo") and active_path and os.path.isfile(active_path):
+        poster = active.get("poster") or ensure_poster_frame(active_path)
+        if poster and os.path.isfile(poster):
+            if current_txt != poster:
+                sync_caelestia_wallpaper(poster, [])
+        print(json.dumps({"ok": True, "restored": True, "isVideo": True, "path": active_path}))
+        return 0
+    if (active_path and not os.path.isfile(active_path)) or (current_txt and not os.path.isfile(current_txt)):
+        fallback = _pick_fallback_wallpaper(active_path or current_txt)
+        if fallback:
+            res = _apply_media(fallback, [])
+            print(json.dumps({"ok": True, "restored": True, "fallback": fallback, "isVideo": res.get("isVideo", False)}))
+            return 0
+    print(json.dumps({"ok": True, "restored": False, "isVideo": False}))
+    return 0
+
+
+def cmd_mute() -> int:
+    active = read_active()
+    sound = not bool(active.get("sound", False))
+    active["sound"] = sound
+    write_active(active)
+    mpv_send(["set_property", "mute", not sound])
+    print(json.dumps({"ok": True, "sound": sound}))
+    return 0
+
+
+def cmd_pause() -> int:
+    active = read_active()
+    paused = not bool(active.get("paused", False))
+    active["paused"] = paused
+    write_active(active)
+    mpv_send(["set_property", "pause", paused])
+    print(json.dumps({"ok": True, "paused": paused}))
+    return 0
+
+
+def cmd_trash(args: list[str]) -> int:
+    if not args:
+        print(json.dumps({"ok": False, "error": "Missing path"}))
+        return 1
+    path = os.path.expanduser(args[0])
+    if not os.path.exists(path):
+        print(json.dumps({"ok": False, "error": "File not found"}))
+        return 1
+
+    active = read_active()
+    current_txt = CAELESTIA_PATH_TXT.read_text(encoding="utf-8").strip() if CAELESTIA_PATH_TXT.is_file() else ""
+    target_real = os.path.realpath(path)
+    was_active = (
+        (active.get("path") and os.path.realpath(active["path"]) == target_real)
+        or (current_txt and os.path.realpath(current_txt) == target_real)
+    )
+
+    trashed = False
+    err_msg = ""
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+
+        Gio.File.new_for_path(path).trash(None)
+        trashed = True
+    except Exception as e:
+        res = subprocess.run(["trash-put", path], capture_output=True, text=True)
+        if res.returncode == 0:
+            trashed = True
+        else:
+            err_msg = str(e)
+
+    if not trashed:
+        print(json.dumps({"ok": False, "error": err_msg}))
+        return 1
+
+    out: dict[str, object] = {"ok": True, "path": path}
+    if was_active:
+        fallback = _pick_fallback_wallpaper(path)
+        if fallback:
+            _apply_media(fallback, [])
+            out["fallback"] = fallback
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_preview(args: list[str]) -> int:
+    if not args:
+        return 1
+    path = os.path.expanduser(args[0])
+    if not os.path.isfile(path):
+        return 1
+    ext = os.path.splitext(path)[1].lower()
+    _, is_vid, is_anim = classify_ext(ext)
+    if is_vid or is_anim:
+        # Disable auto-pause during live preview so clips always play smoothly behind the launcher
+        launch_mpvpaper(path, sound=False, auto_pause=False)
+        mpv_send(["set_property", "mute", True])
+        mpv_send(["set_property", "pause", False])
+    else:
+        if is_mpvpaper_running():
+            stop_mpvpaper()
+    return 0
+
+
+def cmd_preview_stop() -> int:
+    active = read_active()
+    if active.get("isVideo") and active.get("path") and os.path.isfile(active["path"]):
+        launch_mpvpaper(
+            active["path"],
+            sound=bool(active.get("sound", False)),
+            auto_pause=bool(active.get("autoPause", True)),
+        )
+        if active.get("paused"):
+            mpv_send(["set_property", "pause", True])
+    else:
+        if is_mpvpaper_running():
+            stop_mpvpaper()
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args:
+        print("usage: caelestia-wallctl <scan|thumb|apply|preview|preview-stop|restore|mute|pause|trash>", file=sys.stderr)
+        return 2
+    sub, rest = args[0], args[1:]
+    if sub == "scan":
+        return cmd_scan()
+    if sub == "thumb":
+        return cmd_thumb(rest)
+    if sub == "apply":
+        return cmd_apply(rest)
+    if sub == "preview":
+        return cmd_preview(rest)
+    if sub == "preview-stop":
+        return cmd_preview_stop()
+    if sub == "restore":
+        return cmd_restore()
+    if sub == "mute":
+        return cmd_mute()
+    if sub == "pause":
+        return cmd_pause()
+    if sub == "trash":
+        return cmd_trash(rest)
+    print(f"unknown subcommand: {sub}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

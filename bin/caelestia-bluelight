@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Lightweight Hyprland CTM hardware Blue Light Filter daemon (stdin-driven)."""
+
+from __future__ import annotations
+
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+
+
+def pack_str(s: str) -> bytes:
+    b = s.encode("utf-8") + b"\x00"
+    pad = (4 - (len(b) % 4)) % 4
+    return struct.pack("=I", len(b)) + b + (b"\x00" * pad)
+
+
+def wl_fixed(v: float) -> int:
+    return int(round(v * 256.0))
+
+
+def ctm_for_state(strength: float, warm: bool) -> tuple[float, float, float]:
+    s = max(0.0, min(1.0, strength))
+    if s <= 0.004:
+        return 1.0, 1.0, 1.0
+    if warm:
+        # Warm eye-friendly night light (~6500K -> ~2600K) + gentle glare softening
+        dim = 1.0 - 0.32 * s
+        r = 1.0 * dim
+        g = (1.0 - 0.34 * s) * dim
+        b = (1.0 - 0.72 * s) * dim
+        return r, g, b
+    # Neutral night dimmer: smoothly dims screen luminance down to 20% while keeping blacks pure
+    scale = 1.0 - 0.80 * s
+    return scale, scale, scale
+
+
+class HyprCtmClient:
+    def __init__(self) -> None:
+        rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        wd = os.environ.get("WAYLAND_DISPLAY", "wayland-1")
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(os.path.join(rt, wd))
+        self.next_id = 4
+        self.ctm_name: int | None = None
+        self.ctm_ver = 1
+        self.ctm_obj: int | None = None
+        self.outputs_by_global: dict[int, int] = {}
+        self.current_strength = 0.0
+        self.current_warm = False
+        self.blocked = False
+
+        # wl_display.get_registry(id=2) + sync(id=3)
+        self.sock.sendall(
+            struct.pack("=IHHI", 1, 1, 12, 2) + struct.pack("=IHHI", 1, 0, 12, 3)
+        )
+        self._sync_initial()
+
+    def _sync_initial(self) -> None:
+        buf = b""
+        done = False
+        pending_binds: list[tuple[int, str, int]] = []
+        while not done:
+            chunk = self.sock.recv(8192)
+            if not chunk:
+                break
+            buf += chunk
+            i = 0
+            while i + 8 <= len(buf):
+                oid, op_sz = struct.unpack_from("=II", buf, i)
+                op, sz = op_sz & 0xFFFF, op_sz >> 16
+                if sz < 8 or i + sz > len(buf):
+                    break
+                if oid == 2 and op == 0 and sz >= 20:
+                    name, slen = struct.unpack_from("=II", buf, i + 8)
+                    iface = buf[i + 16 : i + 16 + max(0, slen - 1)].decode("utf-8", "replace")
+                    ver_off = i + 16 + ((slen + 3) & ~3)
+                    ver = struct.unpack_from("=I", buf, ver_off)[0]
+                    if iface == "hyprland_ctm_control_manager_v1":
+                        self.ctm_name = name
+                        self.ctm_ver = min(ver, 2)
+                    elif iface == "wl_output":
+                        pending_binds.append((name, "wl_output", min(ver, 4)))
+                elif oid == 3 and op == 0:
+                    done = True
+                i += sz
+            buf = buf[i:]
+
+        if self.ctm_name is None:
+            raise RuntimeError("hyprland_ctm_control_manager_v1 not exposed")
+
+        msg = bytearray()
+        self.ctm_obj = self._bind(msg, self.ctm_name, "hyprland_ctm_control_manager_v1", self.ctm_ver)
+        for gname, iface, ver in pending_binds:
+            self.outputs_by_global[gname] = self._bind(msg, gname, iface, ver)
+        if msg:
+            self.sock.sendall(msg)
+
+    def _bind(self, buf: bytearray, gname: int, iface: str, ver: int) -> int:
+        obj_id = self.next_id
+        self.next_id += 1
+        s = pack_str(iface)
+        buf += (
+            struct.pack("=IHHI", 2, 0, 8 + 4 + len(s) + 8, gname)
+            + s
+            + struct.pack("=II", ver, obj_id)
+        )
+        return obj_id
+
+    def apply(self, strength: float, warm: bool | None = None) -> None:
+        self.current_strength = max(0.0, min(1.0, strength))
+        if warm is not None:
+            self.current_warm = warm
+        if self.ctm_obj is None or self.blocked or not self.outputs_by_global:
+            return
+        r, g, b = ctm_for_state(self.current_strength, self.current_warm)
+        fr, fg, fb = wl_fixed(r), wl_fixed(g), wl_fixed(b)
+        msg = bytearray()
+        for out_id in self.outputs_by_global.values():
+            msg += struct.pack(
+                "=IHHIiiiiiiiii",
+                self.ctm_obj,
+                0,
+                48,
+                out_id,
+                fr,
+                0,
+                0,
+                0,
+                fg,
+                0,
+                0,
+                0,
+                fb,
+            )
+        msg += struct.pack("=IHH", self.ctm_obj, 1, 8)  # commit
+        self.sock.sendall(msg)
+
+    def handle_wayland_events(self) -> bool:
+        try:
+            data = self.sock.recv(8192)
+        except OSError:
+            return False
+        if not data:
+            return False
+        i = 0
+        reapply = False
+        bind_msg = bytearray()
+        while i + 8 <= len(data):
+            oid, op_sz = struct.unpack_from("=II", data, i)
+            op, sz = op_sz & 0xFFFF, op_sz >> 16
+            if sz < 8 or i + sz > len(data):
+                break
+            if oid == 2 and op == 0 and sz >= 20:
+                name, slen = struct.unpack_from("=II", data, i + 8)
+                iface = data[i + 16 : i + 16 + max(0, slen - 1)].decode("utf-8", "replace")
+                if iface == "wl_output":
+                    ver_off = i + 16 + ((slen + 3) & ~3)
+                    ver = struct.unpack_from("=I", data, ver_off)[0]
+                    self.outputs_by_global[name] = self._bind(bind_msg, name, "wl_output", min(ver, 4))
+                    reapply = True
+            elif oid == 2 and op == 1 and sz >= 12:
+                name = struct.unpack_from("=I", data, i + 8)[0]
+                self.outputs_by_global.pop(name, None)
+            elif oid == self.ctm_obj and op == 0:
+                self.blocked = True
+            i += sz
+        if bind_msg:
+            self.sock.sendall(bind_msg)
+        if reapply and not self.blocked:
+            self.apply(self.current_strength)
+        return True
+
+    def close(self) -> None:
+        try:
+            if self.ctm_obj is not None:
+                self.sock.sendall(struct.pack("=IHH", self.ctm_obj, 2, 8))
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def main() -> int:
+    initial = 0.0
+    if len(sys.argv) >= 2:
+        try:
+            initial = float(sys.argv[1])
+        except ValueError:
+            pass
+
+    client = HyprCtmClient()
+    running = True
+
+    def _stop(_sig, _frm) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    if initial > 0.004:
+        client.apply(initial)
+
+    stdin_fd = sys.stdin.fileno()
+    buf = ""
+    try:
+        while running:
+            rlist, _, _ = select.select([stdin_fd, client.sock], [], [], 1.0)
+            if client.sock in rlist:
+                if not client.handle_wayland_events():
+                    break
+            if stdin_fd in rlist:
+                chunk = os.read(stdin_fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", "replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if not line:
+                        continue
+                    parts = line.split()
+                    try:
+                        val = float(parts[0])
+                        warm = parts[1].lower() in ("1", "true", "warm") if len(parts) > 1 else None
+                        client.apply(val, warm)
+                    except ValueError:
+                        pass
+    finally:
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""Caelestia Clipboard backend + Quickshell overlay trigger (with Fuzzel fallback)."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from PIL import Image
+
+RUNTIME_DIR = Path(os.getenv("XDG_RUNTIME_DIR", "/tmp"))
+STATE_DIR = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state"))
+CACHE_DIR = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
+LOCK_PATH = RUNTIME_DIR / "clipboard-menu.lock"
+PINS_DIR = STATE_DIR / "caelestia" / "clipboard-pins"
+PINS_INDEX = PINS_DIR / "index.json"
+THUMBS_DIR = CACHE_DIR / "caelestia" / "clipboard-thumbs"
+THUMBS_META = THUMBS_DIR / "meta.json"
+SNIPPETS_META = THUMBS_DIR / "snippets.json"
+
+ICON_PIN = "\U000f0403"
+ICON_UNPIN = "\U000f0404"
+ICON_CLEAR = "\U000f05e9"
+ICON_DELETE = "\U000f01b4"
+
+BINARY_RE = re.compile(r"^\[\[ binary data (.+) \]\]$")
+URL_RE = re.compile(r"^https?://\S+$", re.I)
+CODE_HINT_RE = re.compile(r"(?:\b(?:def|function|const|let|var|import|export|class|return|sudo|systemctl)\b|[{};]|=>|#!/|</)")
+THUMB_MAX_SIZE = (512, 512)
+MAX_DECODE_SNIPPETS = 28
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def load_json(path: Path, default: object) -> object:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def load_pins() -> list[dict[str, str]]:
+    raw = load_json(PINS_INDEX, [])
+    if not isinstance(raw, list):
+        return []
+
+    pins: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        h = item.get("hash")
+        preview = item.get("preview")
+        if not isinstance(h, str) or not isinstance(preview, str) or h in seen:
+            continue
+        if (PINS_DIR / f"{h}.bin").is_file():
+            pins.append({"hash": h, "preview": preview})
+            seen.add(h)
+    return pins
+
+
+def save_pins(pins: list[dict[str, str]]) -> None:
+    PINS_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(PINS_INDEX, json.dumps(pins, indent=2) + "\n")
+    keep = {f"{p['hash']}.bin" for p in pins}
+    for entry in PINS_DIR.iterdir():
+        if entry.suffix == ".bin" and entry.name not in keep:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
+def load_thumbs_meta() -> dict[str, dict[str, str]]:
+    raw = load_json(THUMBS_META, {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_thumbs_meta(meta: dict[str, dict[str, str]], active_thumbs: set[str]) -> None:
+    THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(THUMBS_META, json.dumps(meta, separators=(",", ":"), ensure_ascii=False))
+    for entry in THUMBS_DIR.iterdir():
+        if entry.suffix in {".png", ".svg"} and str(entry) not in active_thumbs:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
+def load_snippets_meta() -> dict[str, dict[str, object]]:
+    raw = load_json(SNIPPETS_META, {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def save_snippets_meta(snippets: dict[str, dict[str, object]]) -> None:
+    THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(SNIPPETS_META, json.dumps(snippets, separators=(",", ":"), ensure_ascii=False))
+
+
+def format_size(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return f"{num_bytes / (1024 * 1024):.1f} MiB"
+    if num_bytes >= 1024:
+        return f"{round(num_bytes / 1024)} KiB"
+    return f"{num_bytes} B"
+
+
+def ensure_image_thumb(digest: str, data: bytes) -> tuple[str | None, str | None, str]:
+    """Generate/return (thumb_path, human_label, compact_badge) for image bytes."""
+    THUMBS_DIR.mkdir(parents=True, exist_ok=True)
+    png_path = THUMBS_DIR / f"{digest}.png"
+    svg_path = THUMBS_DIR / f"{digest}.svg"
+
+    stripped = data[:512].lstrip()
+    if stripped.startswith(b"<svg") or (stripped.startswith(b"<?xml") and b"<svg" in stripped):
+        if not svg_path.is_file():
+            atomic_write_bytes(svg_path, data)
+        size_str = format_size(len(data))
+        return str(svg_path), f"Image · SVG ({size_str})", f"SVG · {size_str}"
+
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            w, h = im.size
+            fmt = (im.format or "IMG").upper()
+            if not png_path.is_file():
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA")
+                elif im.mode == "RGB" and "transparency" in im.info:
+                    im = im.convert("RGBA")
+                thumb = im.copy()
+                thumb.thumbnail(THUMB_MAX_SIZE, Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                thumb.save(buf, format="PNG", optimize=False)
+                atomic_write_bytes(png_path, buf.getvalue())
+            size_str = format_size(len(data))
+            return str(png_path), f"Image · {w}×{h} ({size_str} {fmt})", f"{w}×{h} · {size_str} {fmt}"
+    except Exception:
+        return None, None, ""
+
+
+def cliphist_id_for_raw(raw_line: str) -> str:
+    if "\t" in raw_line:
+        return raw_line.split("\t", 1)[0]
+    return hashlib.sha1(raw_line.encode("utf-8")).hexdigest()[:16]
+
+
+def cliphist_list() -> list[tuple[str, str]]:
+    res = subprocess.run(["cliphist", "list"], capture_output=True, text=True, check=False)
+    items: list[tuple[str, str]] = []
+    for line in res.stdout.splitlines():
+        if not line:
+            continue
+        if "\t" in line:
+            _, preview = line.split("\t", 1)
+        else:
+            preview = line
+        items.append((line, preview))
+    return items
+
+
+def cliphist_decode(raw_line: str) -> bytes:
+    res = subprocess.run(
+        ["cliphist", "decode"],
+        input=raw_line.encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    return res.stdout
+
+
+def cliphist_delete(raw_line: str) -> None:
+    subprocess.run(
+        ["cliphist", "delete"],
+        input=raw_line.encode("utf-8"),
+        capture_output=True,
+        check=False,
+    )
+
+
+def cliphist_wipe() -> None:
+    subprocess.run(["cliphist", "wipe"], capture_output=True, check=False)
+
+
+def send_toast(title: str, message: str, icon: str = "content_paste") -> None:
+    res = subprocess.run(
+        ["caelestia", "shell", "toaster", "success", title, message, icon],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if res.returncode != 0:
+        subprocess.run(
+            ["notify-send", "-a", "Clipboard", "-i", "edit-paste", title, message],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+
+
+def copy_bytes(data: bytes, lock_fd: int | None = None) -> None:
+    if lock_fd is not None:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+    proc = subprocess.Popen(
+        ["wl-copy"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    proc.communicate(input=data)
+
+
+def sanitize_field(text: str) -> str:
+    return " ".join(text.replace("\t", " ").replace("\r", " ").replace("\n", " ").split())
+
+
+def make_text_snippet(raw_bytes: bytes | None, fallback_preview: str) -> tuple[str, int, int, str]:
+    """Return (snippet, line_count, char_count, content_type) for text clip."""
+    if raw_bytes is not None:
+        decoded = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    else:
+        decoded = fallback_preview
+
+    lines = [ln.rstrip() for ln in decoded.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    if not lines:
+        clean = sanitize_field(fallback_preview)
+        lines = [clean] if clean else []
+
+    line_count = max(1, len(lines))
+    joined = "\n".join(lines)
+    char_count = len(joined)
+    snippet = "\n".join(lines[:6])
+    if len(snippet) > 360:
+        snippet = snippet[:357].rstrip() + "…"
+    elif len(lines) > 6:
+        snippet += "\n…"
+
+    single = joined.strip()
+    if URL_RE.match(single):
+        ctype = "url"
+    elif (line_count > 1 and CODE_HINT_RE.search(joined)) or CODE_HINT_RE.search(single):
+        ctype = "code"
+    else:
+        ctype = "text"
+    return snippet, line_count, char_count, ctype
+
+
+def inspect_binary_clip(raw_line: str, preview: str, meta: dict[str, dict[str, str]]) -> dict[str, str]:
+    cached = meta.get(raw_line)
+    if cached and cached.get("thumb") and Path(cached["thumb"]).is_file():
+        if "badge" in cached:
+            return cached
+
+    try:
+        data = cliphist_decode(raw_line)
+    except subprocess.CalledProcessError:
+        clean = sanitize_field(preview)
+        return {"hash": "", "thumb": "", "label": clean, "badge": clean}
+
+    digest = hashlib.sha256(data).hexdigest()
+    thumb, label, badge = ensure_image_thumb(digest, data)
+    if not label:
+        m = BINARY_RE.match(preview)
+        label = f"Binary · {m.group(1)}" if m else sanitize_field(preview)
+        badge = label
+    entry = {"hash": digest, "thumb": thumb or "", "label": label, "badge": badge}
+    meta[raw_line] = entry
+    return entry
+
+
+def inspect_pin_visual(pin: dict[str, str]) -> tuple[str, str, str, bytes | None]:
+    """Return (display_label, badge, thumb_path_or_empty, raw_bytes_if_read) for a pinned item."""
+    h = pin["hash"]
+    preview = pin["preview"]
+    bin_path = PINS_DIR / f"{h}.bin"
+    raw_bytes: bytes | None = None
+    try:
+        raw_bytes = bin_path.read_bytes()
+    except OSError:
+        raw_bytes = None
+
+    if BINARY_RE.match(preview) or (THUMBS_DIR / f"{h}.png").is_file() or (THUMBS_DIR / f"{h}.svg").is_file():
+        if raw_bytes is not None:
+            thumb, label, badge = ensure_image_thumb(h, raw_bytes)
+            if label:
+                return label, badge, thumb or "", raw_bytes
+    clean = sanitize_field(preview)
+    return clean, clean, "", raw_bytes
+
+
+def format_dmenu_line(display: str, match_text: str, icon_path: str = "") -> str:
+    line = f"{sanitize_field(display)}\t{sanitize_field(match_text)}"
+    if icon_path:
+        line += f"\0icon\x1f{icon_path}"
+    return line
+
+
+def build_items(include_snippets: bool = False) -> tuple[list[dict[str, object]], list[dict[str, str]], list[tuple[str, str]]]:
+    pins = load_pins()
+    hist = cliphist_list()
+    meta = load_thumbs_meta()
+    meta_dirty = False
+    active_thumbs: set[str] = set()
+
+    pinned_hashes = {p["hash"]: p for p in pins}
+    pinned_previews = {p["preview"] for p in pins}
+    pin_matching_lines: dict[str, list[str]] = {p["hash"]: [] for p in pins}
+    if pins:
+        unpinned_hist: list[tuple[str, str]] = []
+        for raw_line, preview in hist:
+            if preview in pinned_previews:
+                try:
+                    digest = hashlib.sha256(cliphist_decode(raw_line)).hexdigest()
+                except subprocess.CalledProcessError:
+                    digest = ""
+                if digest in pinned_hashes:
+                    pin_matching_lines[digest].append(raw_line)
+                    continue
+            unpinned_hist.append((raw_line, preview))
+    else:
+        unpinned_hist = list(hist)
+
+    entries: list[dict[str, object]] = []
+    for p in pins:
+        label, badge, thumb, raw_bytes = inspect_pin_visual(p)
+        if thumb:
+            active_thumbs.add(thumb)
+            snippet = badge
+            line_count = 1
+            char_count = len(badge)
+            ctype = "image"
+            meta_badge = badge
+        else:
+            snippet, line_count, char_count, ctype = make_text_snippet(raw_bytes if include_snippets else None, p["preview"])
+            meta_badge = "URL" if ctype == "url" else (f"Code · {line_count}L" if ctype == "code" else (f"{line_count} lines" if line_count > 1 else f"{char_count} chars"))
+
+        display = f"{ICON_PIN}  {label}"
+        match_text = f"{label} {snippet} {p['preview']} pin"
+        entries.append(
+            {
+                "id": p["hash"],
+                "kind": "pin",
+                "isPinned": True,
+                "isImage": bool(thumb),
+                "hash": p["hash"],
+                "preview": p["preview"],
+                "label": label,
+                "badge": meta_badge,
+                "snippet": snippet,
+                "lineCount": line_count,
+                "charCount": char_count,
+                "contentType": ctype,
+                "thumb": thumb,
+                "searchText": f"{label} {snippet} {p['preview']} {meta_badge} pinned".lower(),
+                "dmenu": format_dmenu_line(display, match_text, thumb),
+                "matching_lines": json.dumps(pin_matching_lines.get(p["hash"], [])),
+            }
+        )
+
+    live_raw_lines = {raw for raw, _ in hist}
+    stale_keys = [k for k in meta if k not in live_raw_lines]
+    if stale_keys:
+        for k in stale_keys:
+            del meta[k]
+        meta_dirty = True
+
+    snippets_meta = load_snippets_meta() if include_snippets else {}
+    snippets_dirty = False
+    if include_snippets:
+        stale_snip = [k for k in snippets_meta if k not in live_raw_lines]
+        if stale_snip:
+            for k in stale_snip:
+                del snippets_meta[k]
+            snippets_dirty = True
+
+    decoded_snippets = 0
+    for raw_line, preview in unpinned_hist:
+        thumb = ""
+        cid = cliphist_id_for_raw(raw_line)
+        if BINARY_RE.match(preview):
+            had = (
+                raw_line in meta
+                and bool(meta[raw_line].get("thumb"))
+                and "badge" in meta[raw_line]
+                and Path(meta[raw_line]["thumb"]).is_file()
+            )
+            info = inspect_binary_clip(raw_line, preview, meta)
+            if not had:
+                meta_dirty = True
+            label = info["label"]
+            thumb = info["thumb"]
+            badge = info.get("badge") or label
+            if thumb:
+                active_thumbs.add(thumb)
+                ctype = "image"
+            else:
+                ctype = "text"
+            snippet = badge
+            line_count = 1
+            char_count = len(badge)
+            meta_badge = badge
+            match_text = f"{label} {preview} image binary"
+        else:
+            label = sanitize_field(preview)
+            cached_snip = snippets_meta.get(raw_line) if include_snippets else None
+            if (
+                isinstance(cached_snip, dict)
+                and isinstance(cached_snip.get("s"), str)
+                and isinstance(cached_snip.get("l"), int)
+                and isinstance(cached_snip.get("c"), int)
+                and isinstance(cached_snip.get("t"), str)
+            ):
+                snippet = cached_snip["s"]
+                line_count = cached_snip["l"]
+                char_count = cached_snip["c"]
+                ctype = cached_snip["t"]
+            else:
+                raw_bytes = None
+                decoded_ok = False
+                if include_snippets and decoded_snippets < MAX_DECODE_SNIPPETS:
+                    try:
+                        raw_bytes = cliphist_decode(raw_line)
+                        decoded_snippets += 1
+                        decoded_ok = True
+                    except subprocess.CalledProcessError:
+                        raw_bytes = None
+                snippet, line_count, char_count, ctype = make_text_snippet(raw_bytes, preview)
+                if decoded_ok:
+                    snippets_meta[raw_line] = {
+                        "s": snippet,
+                        "l": line_count,
+                        "c": char_count,
+                        "t": ctype,
+                    }
+                    snippets_dirty = True
+            meta_badge = "URL" if ctype == "url" else (f"Code · {line_count}L" if ctype == "code" else (f"{line_count} lines" if line_count > 1 else f"{char_count} chars"))
+            match_text = f"{label} {snippet}"
+
+        entries.append(
+            {
+                "id": cid,
+                "kind": "hist",
+                "isPinned": False,
+                "isImage": bool(thumb),
+                "raw": raw_line,
+                "preview": preview,
+                "label": label,
+                "badge": meta_badge,
+                "snippet": snippet,
+                "lineCount": line_count,
+                "charCount": char_count,
+                "contentType": ctype,
+                "thumb": thumb,
+                "searchText": f"{label} {snippet} {preview} {meta_badge}".lower(),
+                "dmenu": format_dmenu_line(label, match_text, thumb),
+            }
+        )
+
+    if meta_dirty:
+        save_thumbs_meta(meta, active_thumbs)
+    if snippets_dirty:
+        save_snippets_meta(snippets_meta)
+
+    return entries, pins, unpinned_hist
+
+
+def build_json_payload() -> dict[str, object]:
+    entries, pins, _ = build_items(include_snippets=True)
+    public_items = []
+    for e in entries:
+        public_items.append(
+            {
+                "id": e["id"],
+                "kind": e["kind"],
+                "isPinned": e["isPinned"],
+                "isImage": e["isImage"],
+                "label": e["label"],
+                "badge": e["badge"],
+                "snippet": e["snippet"],
+                "lineCount": e["lineCount"],
+                "charCount": e["charCount"],
+                "contentType": e["contentType"],
+                "thumb": e["thumb"],
+                "searchText": e["searchText"],
+            }
+        )
+    return {
+        "total": len(public_items),
+        "pinnedCount": len(pins),
+        "items": public_items,
+    }
+
+
+def find_hist_entry_by_id(entries: list[dict[str, object]], cid: str) -> dict[str, object] | None:
+    for e in entries:
+        if e["kind"] == "hist" and e["id"] == cid:
+            return e
+    return None
+
+
+def find_pin_entry_by_id(entries: list[dict[str, object]], pid: str) -> dict[str, object] | None:
+    for e in entries:
+        if e["kind"] == "pin" and e["id"] == pid:
+            return e
+    return None
+
+
+def toggle_pin_hist(raw_line: str, preview: str) -> None:
+    data = cliphist_decode(raw_line)
+    digest = hashlib.sha256(data).hexdigest()
+    pins = load_pins()
+    if any(p["hash"] == digest for p in pins):
+        pins = [p for p in pins if p["hash"] != digest]
+    else:
+        atomic_write_bytes(PINS_DIR / f"{digest}.bin", data)
+        pins.insert(0, {"hash": digest, "preview": preview})
+    save_pins(pins)
+
+
+def remove_pin(digest: str) -> None:
+    pins = [p for p in load_pins() if p["hash"] != digest]
+    save_pins(pins)
+
+
+def clear_history(mode: str) -> None:
+    pins = load_pins()
+    cliphist_wipe()
+    if mode == "all":
+        save_pins([])
+        save_thumbs_meta({}, set())
+        send_toast("Clipboard", "Cleared all clipboard history and pins", "delete_sweep")
+    else:
+        msg = f"Cleared unpinned history ({len(pins)} pinned kept)" if pins else "Cleared all clipboard history"
+        send_toast("Clipboard", msg, "delete_sweep")
+
+
+def run_fuzzel(lines: list[str], args: list[str]) -> tuple[int, int | None]:
+    payload = "\n".join(lines)
+    res = subprocess.run(
+        ["fuzzel", "--dmenu", "--index", "--only-match", *args],
+        input=payload,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    idx: int | None = None
+    out = res.stdout.strip()
+    if out.isdigit():
+        parsed = int(out)
+        if 0 <= parsed < len(lines):
+            idx = parsed
+    return res.returncode, idx
+
+
+def run_pin_mode() -> None:
+    while True:
+        entries, _, _ = build_items()
+        if not entries:
+            return
+        lines = []
+        for e in entries:
+            icon = ICON_PIN if e["kind"] == "pin" else ICON_UNPIN
+            lines.append(format_dmenu_line(f"{icon}  {e['label']}", f"{e['label']} {e['preview']}", str(e.get("thumb", ""))))
+
+        rc, idx = run_fuzzel(
+            lines,
+            [
+                f"--prompt=pin {ICON_PIN} > ",
+                "--placeholder=Select item to pin or unpin",
+                "--mesg=Enter: toggle pin  |  Esc: back",
+                "--with-nth=1",
+                "--match-nth=2",
+                "--width=55",
+            ],
+        )
+        if rc < 0:
+            raise SystemExit(0)
+        if rc != 0 or idx is None:
+            return
+        chosen = entries[idx]
+        if chosen["kind"] == "pin":
+            remove_pin(str(chosen["hash"]))
+        else:
+            toggle_pin_hist(str(chosen["raw"]), str(chosen["preview"]))
+
+
+def run_clear_mode(lock_fd: int) -> bool:
+    pins = load_pins()
+    if pins:
+        options = [
+            (f"{ICON_CLEAR}  Keep {len(pins)} pinned, clear rest", "unpinned"),
+            (f"{ICON_DELETE}  Clear all + {len(pins)} pinned", "all"),
+            ("Cancel", "cancel"),
+        ]
+    else:
+        options = [
+            (f"{ICON_CLEAR}  Clear all history", "unpinned"),
+            ("Cancel", "cancel"),
+        ]
+
+    rc, idx = run_fuzzel(
+        [label for label, _ in options],
+        [
+            "--prompt=clear > ",
+            "--placeholder=Choose an action",
+            "--mesg=Clear clipboard history?",
+            "--width=44",
+            "--minimal-lines",
+        ],
+    )
+    if rc < 0:
+        raise SystemExit(0)
+    if rc != 0 or idx is None:
+        return False
+
+    action = options[idx][1]
+    if action == "cancel":
+        return False
+
+    try:
+        os.close(lock_fd)
+    except OSError:
+        pass
+
+    clear_history(action)
+    return True
+
+
+def run_fuzzel_ui() -> int:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        subprocess.run(["pkill", "-x", "fuzzel"], stderr=subprocess.DEVNULL, check=False)
+        return 0
+
+    if subprocess.run(["pgrep", "-x", "fuzzel"], stdout=subprocess.DEVNULL, check=False).returncode == 0:
+        subprocess.run(["pkill", "-x", "fuzzel"], stderr=subprocess.DEVNULL, check=False)
+        time.sleep(0.05)
+
+    while True:
+        entries, _, _ = build_items()
+
+        rows: list[dict[str, object]] = [
+            {"kind": "action", "action": "pin_mode", "dmenu": format_dmenu_line(ICON_PIN, "pin unpin")},
+            {"kind": "action", "action": "clear_mode", "dmenu": format_dmenu_line(ICON_CLEAR, "clear all wipe")},
+        ]
+        if entries:
+            rows.extend(entries)
+            select_idx = "2"
+        else:
+            rows.append({"kind": "empty", "dmenu": format_dmenu_line("Clipboard history is empty", "empty")})
+            select_idx = "2"
+
+        rc, idx = run_fuzzel(
+            [str(r["dmenu"]) for r in rows],
+            [
+                "--prompt=clip > ",
+                "--placeholder=Type to search clipboard",
+                "--mesg=Alt+P: pin  ·  Alt+D: del  ·  Alt+X: clear",
+                "--with-nth=1",
+                "--match-nth=2",
+                f"--select-index={select_idx}",
+                "--width=55",
+                "--override=key-bindings.delete-next-word=none",
+                "--override=key-bindings.custom-1=Mod1+p",
+                "--override=key-bindings.custom-2=Mod1+d",
+                "--override=key-bindings.custom-3=Mod1+x",
+            ],
+        )
+
+        if rc == 12:
+            if run_clear_mode(lock_fd):
+                return 0
+            continue
+
+        if rc == 10:
+            if idx is None:
+                continue
+            row = rows[idx]
+            if row["kind"] == "pin":
+                remove_pin(str(row["hash"]))
+            elif row["kind"] == "hist":
+                toggle_pin_hist(str(row["raw"]), str(row["preview"]))
+            elif row["kind"] == "action" and row.get("action") == "pin_mode":
+                run_pin_mode()
+            continue
+
+        if rc == 11:
+            if idx is None:
+                continue
+            row = rows[idx]
+            if row["kind"] == "pin":
+                for line in json.loads(str(row.get("matching_lines", "[]"))):
+                    cliphist_delete(line)
+                remove_pin(str(row["hash"]))
+            elif row["kind"] == "hist":
+                cliphist_delete(str(row["raw"]))
+            continue
+
+        if rc != 0 or idx is None:
+            return 0
+
+        row = rows[idx]
+        if row["kind"] == "action":
+            if row["action"] == "pin_mode":
+                run_pin_mode()
+                continue
+            if row["action"] == "clear_mode":
+                if run_clear_mode(lock_fd):
+                    return 0
+                continue
+        elif row["kind"] == "pin":
+            data = (PINS_DIR / f"{row['hash']}.bin").read_bytes()
+            copy_bytes(data, lock_fd)
+            return 0
+        elif row["kind"] == "hist":
+            data = cliphist_decode(str(row["raw"]))
+            copy_bytes(data, lock_fd)
+            return 0
+        elif row["kind"] == "empty":
+            return 0
+
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) <= 1:
+        res = subprocess.run(
+            ["qs", "ipc", "-c", "caelestia", "call", "clipboard", "toggle"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if res.returncode == 0:
+            return 0
+        return run_fuzzel_ui()
+
+    cmd = argv[1]
+    if cmd == "--fuzzel":
+        return run_fuzzel_ui()
+
+    if cmd == "--list-json":
+        print(json.dumps(build_json_payload(), separators=(",", ":"), ensure_ascii=False))
+        return 0
+
+    if cmd == "--copy" and len(argv) >= 4:
+        kind, item_id = argv[2], argv[3]
+        if kind == "pin":
+            bin_path = PINS_DIR / f"{item_id}.bin"
+            if bin_path.is_file():
+                copy_bytes(bin_path.read_bytes())
+                return 0
+            return 1
+        for raw_line, _ in cliphist_list():
+            if cliphist_id_for_raw(raw_line) == item_id:
+                copy_bytes(cliphist_decode(raw_line))
+                return 0
+        return 1
+
+    if cmd == "--pin" and len(argv) >= 4:
+        kind, item_id = argv[2], argv[3]
+        if kind == "pin":
+            remove_pin(item_id)
+        else:
+            entries, _, _ = build_items(include_snippets=False)
+            found = find_hist_entry_by_id(entries, item_id)
+            if found:
+                toggle_pin_hist(str(found["raw"]), str(found["preview"]))
+        print(json.dumps(build_json_payload(), separators=(",", ":"), ensure_ascii=False))
+        return 0
+
+    if cmd == "--delete" and len(argv) >= 4:
+        kind, item_id = argv[2], argv[3]
+        entries, _, _ = build_items(include_snippets=False)
+        if kind == "pin":
+            found = find_pin_entry_by_id(entries, item_id)
+            if found:
+                for line in json.loads(str(found.get("matching_lines", "[]"))):
+                    cliphist_delete(line)
+            remove_pin(item_id)
+        else:
+            found = find_hist_entry_by_id(entries, item_id)
+            if found:
+                cliphist_delete(str(found["raw"]))
+        print(json.dumps(build_json_payload(), separators=(",", ":"), ensure_ascii=False))
+        return 0
+
+    if cmd == "--clear":
+        mode = argv[2] if len(argv) >= 3 else "unpinned"
+        clear_history(mode)
+        print(json.dumps(build_json_payload(), separators=(",", ":"), ensure_ascii=False))
+        return 0
+
+    print(f"Unknown option: {cmd}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

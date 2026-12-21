@@ -1,0 +1,323 @@
+{
+    "appearance": {
+        "font": {
+            "body": {
+                "family": "GoogleSansFlex",
+                "large": {
+                    "italic": false,
+                    "weight": 400
+                },
+                "medium": {
+                    "italic": false,
+                    "weight": 400
+                },
+                "small": {
+                    "italic": false,
+                    "weight": 400
+                }
+            },
+            "clock": "Rubik",
+            "headline": {
+                "family": "GoogleSansFlex",
+                "large": {
+                    "weight": 500
+                },
+                "medium": {
+                    "weight": 500
+                },
+                "small": {
+                    "weight": 500
+                }
+            },
+            "label": {
+                "family": "GoogleSansFlex",
+                "large": {
+                    "italic": false,
+                    "weight": 500
+                },
+                "medium": {
+                    "italic": false,
+                    "weight": 500
+                },
+                "small": {
+                    "italic": false,
+                    "weight": 400
+                }
+            },
+            "scale": 1,
+            "title": {
+                "family": "GoogleSansFlex",
+                "large": {
+                    "weight": 500
+                },
+                "medium": {
+                    "weight": 500
+                },
+                "small": {
+                    "weight": 500
+                }
+            }
+        },
+        "transparency": {
+            "base": 0.7,
+            "enabled": true,
+            "layers": 0.2
+        }
+    },
+    "background": {
+        "desktopClock": {
+            "background": {
+                "blur": true,
+                "enabled": true,
+                "opacity": 0.45
+            },
+            "enabled": true,
+            "position": "bottom-right",
+            "scale": 0.95,
+            "shadow": {
+                "enabled": true
+            }
+        },
+        "visualiser": {
+            "autoHide": false,
+            "blur": true,
+            "enabled": true,
+            "rounding": 0.64
+        },
+        "wallpaperEnabled": true
+    },
+    "bar": {
+        "activeWindow": {
+            "compact": true,
+            "inverted": true
+        },
+        "clock": {
+            "background": true,
+            "showDate": true,
+            "showSeconds": true
+        },
+        "persistent": true,
+        "statusIcons": [
+            {
+                "enabled": true,
+                "id": "lockStatus"
+            },
+            {
+                "enabled": true,
+                "id": "audio"
+            },
+            {
+                "enabled": false,
+                "id": "microphone"
+            },
+            {
+                "enabled": true,
+                "id": "kbLayout"
+            },
+            {
+                "enabled": true,
+                "id": "network"
+            },
+            {
+                "enabled": true,
+                "id": "bluetooth"
+            },
+            {
+                "enabled": true,
+                "id": "battery"
+            }
+        ],
+        "tray": {
+            "background": false,
+            "compact": false,
+            "recolour": false
+        },
+        "workspaces": {
+            "activeIndicator": true,
+            "activeTrail": true,
+            "displayType": "Shapes",
+            "maxWindowIcons": 3,
+            "occupiedBg": true,
+            "showUnoccupied": true,
+            "showWindows": true,
+            "showWindowsOnSpecialWorkspaces": true,
+            "shown": 7,
+            "windowIcons": [
+                {
+                    "flags": "i",
+                    "icon": "code",
+                    "name": "",
+                    "regex": "com\\.microsoft\\.VSCode|^code$|codium|zed"
+                },
+                {
+                    "flags": "i",
+                    "icon": "web",
+                    "name": "",
+                    "regex": "firefox|zen|helium|chromium|google-chrome"
+                },
+                {
+                    "flags": "i",
+                    "icon": "terminal",
+                    "name": "",
+                    "regex": "foot|kitty|alacritty|wezterm|ghostty"
+                },
+                {
+                    "flags": "i",
+                    "icon": "folder",
+                    "name": "",
+                    "regex": "dolphin|thunar|nautilus"
+                },
+                {
+                    "flags": "i",
+                    "icon": "music_note",
+                    "name": "",
+                    "regex": "spotify"
+                },
+                {
+                    "flags": "",
+                    "icon": "sports_esports",
+                    "name": "",
+                    "regex": "steam(_app_(default|[0-9]+))?"
+                }
+            ],
+            "workspaceIcons": [
+                {
+                    "flags": "",
+                    "icon": "code",
+                    "name": "1",
+                    "regex": ""
+                },
+                {
+                    "flags": "",
+                    "icon": "web",
+                    "name": "2",
+                    "regex": ""
+                },
+                {
+                    "flags": "",
+                    "icon": "neurology",
+                    "name": "3",
+                    "regex": ""
+                },
+                {
+                    "flags": "",
+                    "icon": "movie",
+                    "name": "4",
+                    "regex": ""
+                },
+                {
+                    "flags": "",
+                    "icon": "terminal",
+                    "name": "5",
+                    "regex": ""
+                },
+                {
+                    "flags": "",
+                    "icon": "folder",
+                    "name": "6",
+                    "regex": ""
+                },
+                {
+                    "flags": "",
+                    "icon": "tune",
+                    "name": "7",
+                    "regex": ""
+                }
+            ]
+        }
+    },
+    "dashboard": {
+        "enabled": true,
+        "mediaUpdateInterval": 200,
+        "resourceUpdateInterval": 500,
+        "showClockSeconds": true
+    },
+    "launcher": {
+        "actionPrefix": ".",
+        "enableDangerousActions": true,
+        "favouriteApps": [
+            "firefox",
+            "com.microsoft.VSCode",
+            "spotify",
+            "zen"
+        ],
+        "maxShown": 5,
+        "maxWallpapers": 20,
+        "showOnHover": false,
+        "useFuzzy": {
+            "actions": true,
+            "apps": true,
+            "schemes": true,
+            "variants": true,
+            "wallpapers": true
+        },
+        "vimKeybinds": false
+    },
+    "lock": {
+        "enableFprint": false,
+        "enableHowdy": false,
+        "enabled": true,
+        "maxFprintTries": 0,
+        "maxHowdyTries": 0,
+        "recolourLogo": false,
+        "useWallpaper": true
+    },
+    "notifs": {
+        "actionOnClick": true,
+        "defaultExpireTimeout": 4500,
+        "expire": true,
+        "groupPreviewNum": 2,
+        "openExpanded": false
+    },
+    "services": {
+        "audioIncrement": 0.06,
+        "brightnessIncrement": 0.05,
+        "clockFormat": "TwelveHour",
+        "defaultPlayer": "Spotify",
+        "gpuType": "Auto",
+        "lyricsBackend": "Auto",
+        "maxVolume": 0.9,
+        "visualiserBars": 78
+    },
+    "utilities": {
+        "maxToasts": 4,
+        "quickToggles": [
+            {
+                "enabled": true,
+                "id": "wifi"
+            },
+            {
+                "enabled": true,
+                "id": "bluetooth"
+            },
+            {
+                "enabled": true,
+                "id": "mic"
+            },
+            {
+                "enabled": true,
+                "id": "settings"
+            },
+            {
+                "enabled": true,
+                "id": "gameMode"
+            },
+            {
+                "enabled": true,
+                "id": "dnd"
+            },
+            {
+                "enabled": true,
+                "id": "vpn"
+            },
+            {
+                "enabled": true,
+                "id": "nightDim"
+            }
+        ],
+        "toasts": {
+            "fullscreen": "important",
+            "nowPlaying": false
+        }
+    }
+}

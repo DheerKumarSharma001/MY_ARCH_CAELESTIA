@@ -1,0 +1,84 @@
+pragma Singleton
+
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import Caelestia.Config
+import Caelestia.I18n
+import qs.components
+import qs.services
+import qs.modules.nexus
+
+Singleton {
+    id: root
+
+    property var _lastWin: null
+
+    function create(parent: Item, props: var): void {
+        _lastWin = nexusComp.createObject(parent ?? dummy, props ?? ({}));
+    }
+
+    IpcHandler {
+        function openPage(idx: int): void {
+            root.create(null, {
+                initialPageIdx: idx
+            });
+        }
+
+        function closeLast(): void {
+            if (root._lastWin) {
+                root._lastWin.visible = false;
+                root._lastWin = null;
+            }
+        }
+
+        target: "nexusPage"
+    }
+
+    QtObject {
+        id: dummy
+    }
+
+    Component {
+        id: nexusComp
+
+        FloatingWindow {
+            id: win
+
+            property int initialPageIdx: 0
+
+            color: Colours.tPalette.m3surface
+            surfaceFormat.opaque: false
+
+            onVisibleChanged: {
+                if (!visible)
+                    destroy();
+            }
+
+            implicitWidth: nexus.implicitWidth
+            implicitHeight: nexus.implicitHeight
+
+            minimumSize.width: contentItem.Tokens.sizes.nexus.minWidth
+            minimumSize.height: contentItem.Tokens.sizes.nexus.minHeight
+
+            contentItem.Config.screen: screen.name
+            contentItem.Tokens.screen: screen.name
+
+            title: Tr.tr("Nexus — %1").arg(PageRegistry.pages[nexus.nState.currentPageIdx].label)
+
+            Nexus {
+                id: nexus
+
+                anchors.fill: parent
+                nState.screen: win.screen
+                nState.isWindow: true
+                nState.currentPageIdx: win.initialPageIdx
+                onClose: win.destroy()
+            }
+
+            Behavior on color {
+                CAnim {}
+            }
+        }
+    }
+}

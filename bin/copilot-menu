@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Customizable Copilot Quick Links & Web Fuzzel launcher + JSON config manager."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from pathlib import Path
+
+CONFIG_DIR = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config")) / "caelestia"
+LINKS_PATH = CONFIG_DIR / "copilot-links.json"
+RUNTIME_DIR = Path(os.getenv("XDG_RUNTIME_DIR", "/tmp"))
+LOCK_PATH = RUNTIME_DIR / "copilot-menu.lock"
+
+DEFAULT_LINKS: list[dict[str, str]] = [
+    {"name": "YouTube", "target": "https://www.youtube.com"},
+    {"name": "Gmail", "target": "https://mail.google.com"},
+    {"name": "GitHub", "target": "https://github.com"},
+    {"name": "Spotify", "target": "spotify"},
+    {"name": "Firefox", "target": "firefox"},
+    {"name": "VS Code", "target": "code"},
+    {"name": "Files", "target": "thunar"},
+    {"name": "Terminal", "target": "foot"},
+    {"name": "Keybindings PDF", "target": "~/Documents/caelestia-keybindings.pdf"},
+]
+
+URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+IPV4_RE = re.compile(r"^([0-9]{1,3}\.){3}[0-9]{1,3}(:[0-9]+)?(/.*)?$")
+HOSTPORT_RE = re.compile(r"^[A-Za-z0-9-]+:[0-9]+(/.*)?$")
+SHELL_META_RE = re.compile(r"[|&;<>()$`\\\"'\n*?\[\]{}~]")
+
+
+def classify_target(target: str) -> str:
+    t = target.strip()
+    if URL_RE.match(t):
+        if t.lower().startswith("file://"):
+            return "file"
+        return "url"
+    if t.startswith(("~/", "/", "~")) or Path(os.path.expandvars(os.path.expanduser(t))).exists():
+        return "file"
+    if " " not in t and "\t" not in t:
+        if t == "localhost" or t.startswith(("localhost:", "localhost/")) or IPV4_RE.match(t) or HOSTPORT_RE.match(t):
+            return "url"
+        if "." in t and not t.startswith(".") and not t.endswith("."):
+            return "url"
+    return "app"
+
+
+def normalize_links(raw: object) -> list[dict[str, str]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name", "")).strip()
+        target = str(item.get("target", "")).strip()
+        if not name or not target:
+            continue
+        out.append({"name": name, "target": target, "kind": classify_target(target)})
+    return out
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def save_links(links: list[dict[str, str]]) -> list[dict[str, str]]:
+    clean = [{"name": l["name"].strip(), "target": l["target"].strip()} for l in links if l.get("name", "").strip() and l.get("target", "").strip()]
+    atomic_write_text(LINKS_PATH, json.dumps(clean, indent=2, ensure_ascii=False) + "\n")
+    return normalize_links(clean)
+
+
+def load_links() -> list[dict[str, str]]:
+    if not LINKS_PATH.is_file():
+        return save_links(DEFAULT_LINKS)
+    try:
+        raw = json.loads(LINKS_PATH.read_text("utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return save_links(DEFAULT_LINKS)
+    return normalize_links(raw)
+
+
+def resolve_website_url(text: str) -> str:
+    s = text.strip()
+    if not s:
+        return ""
+    if URL_RE.match(s):
+        return s
+    if " " not in s and "\t" not in s:
+        if s == "localhost" or s.startswith(("localhost:", "localhost/")):
+            return f"http://{s}"
+        if IPV4_RE.match(s) or HOSTPORT_RE.match(s):
+            return f"http://{s}"
+        if "." in s and not s.startswith(".") and not s.endswith("."):
+            return f"https://{s}"
+    return "https://www.google.com/search?q=" + urllib.parse.quote_plus(s)
+
+
+def spawn_detached(argv: list[str]) -> None:
+    subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def launch_target(target: str) -> None:
+    t = target.strip()
+    if not t:
+        return
+    kind = classify_target(t)
+    if kind == "url":
+        spawn_detached(["xdg-open", resolve_website_url(t)])
+        return
+    if kind == "file":
+        expanded = os.path.expandvars(os.path.expanduser(t))
+        spawn_detached(["xdg-open", expanded])
+        return
+    if SHELL_META_RE.search(t):
+        spawn_detached(["sh", "-c", t])
+    else:
+        try:
+            parts = shlex.split(t)
+        except ValueError:
+            parts = []
+        if parts:
+            spawn_detached(parts)
+        else:
+            spawn_detached(["sh", "-c", t])
+
+
+def run_interactive() -> int:
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        subprocess.run(["pkill", "-x", "fuzzel"], stderr=subprocess.DEVNULL, check=False)
+        return 0
+
+    if subprocess.run(["pgrep", "-x", "fuzzel"], stdout=subprocess.DEVNULL, check=False).returncode == 0:
+        subprocess.run(["pkill", "-x", "fuzzel"], stderr=subprocess.DEVNULL, check=False)
+        time.sleep(0.05)
+
+    links = load_links()
+    payload = "\n".join(item["name"] for item in links)
+    res = subprocess.run(
+        [
+            "fuzzel",
+            "--dmenu",
+            "--prompt=Open: ",
+            "--placeholder=Quick links, apps & web",
+            "--width=34",
+            "--minimal-lines",
+        ],
+        input=payload,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    try:
+        os.close(lock_fd)
+    except OSError:
+        pass
+
+    if res.returncode != 0:
+        return 0
+
+    choice = res.stdout.rstrip("\r\n").strip()
+    if not choice:
+        return 0
+
+    for item in links:
+        if item["name"] == choice:
+            launch_target(item["target"])
+            return 0
+
+    url = resolve_website_url(choice)
+    if url:
+        spawn_detached(["xdg-open", url])
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) <= 1:
+        return run_interactive()
+
+    cmd = argv[1]
+    if cmd == "--list-json":
+        print(json.dumps(load_links(), ensure_ascii=False))
+        return 0
+
+    if cmd == "--reset":
+        print(json.dumps(save_links(DEFAULT_LINKS), ensure_ascii=False))
+        return 0
+
+    if cmd == "--add":
+        if len(argv) < 4:
+            print("Usage: copilot-menu --add <name> <target>", file=sys.stderr)
+            return 1
+        name, target = argv[2].strip(), argv[3].strip()
+        if not name or not target:
+            print("Name and target cannot be empty", file=sys.stderr)
+            return 1
+        links = load_links()
+        links.append({"name": name, "target": target})
+        print(json.dumps(save_links(links), ensure_ascii=False))
+        return 0
+
+    if cmd == "--update":
+        if len(argv) < 5:
+            print("Usage: copilot-menu --update <index> <name> <target>", file=sys.stderr)
+            return 1
+        idx = int(argv[2])
+        name, target = argv[3].strip(), argv[4].strip()
+        links = load_links()
+        if idx < 0 or idx >= len(links) or not name or not target:
+            return 1
+        links[idx] = {"name": name, "target": target}
+        print(json.dumps(save_links(links), ensure_ascii=False))
+        return 0
+
+    if cmd == "--delete":
+        if len(argv) < 3:
+            print("Usage: copilot-menu --delete <index>", file=sys.stderr)
+            return 1
+        idx = int(argv[2])
+        links = load_links()
+        if idx < 0 or idx >= len(links):
+            return 1
+        links.pop(idx)
+        print(json.dumps(save_links(links), ensure_ascii=False))
+        return 0
+
+    if cmd == "--move":
+        if len(argv) < 4:
+            print("Usage: copilot-menu --move <from> <to>", file=sys.stderr)
+            return 1
+        src, dst = int(argv[2]), int(argv[3])
+        links = load_links()
+        if src < 0 or src >= len(links) or dst < 0 or dst >= len(links):
+            return 1
+        item = links.pop(src)
+        links.insert(dst, item)
+        print(json.dumps(save_links(links), ensure_ascii=False))
+        return 0
+
+    print(f"Unknown option: {cmd}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

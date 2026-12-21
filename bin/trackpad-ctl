@@ -1,0 +1,244 @@
+#!/usr/bin/env sh
+set -eu
+
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/caelestia"
+JSON_FILE="$CFG_DIR/trackpad.json"
+LUA_FILE="$CFG_DIR/hypr-trackpad.lua"
+
+detect_touchpad() {
+    hyprctl devices -j 2>/dev/null | jq -r '
+        (.mice // [])
+        | map(select(.name | test("touchpad|trackpad"; "i")))
+        | .[0].name // ""
+    ' 2>/dev/null || true
+}
+
+opt_val() {
+    key="$1"
+    field="$2"
+    fallback="$3"
+    val=$(hyprctl -j getoption "$key" 2>/dev/null | jq -r ".$field // empty" 2>/dev/null || true)
+    [ -n "$val" ] && printf '%s' "$val" || printf '%s' "$fallback"
+}
+
+init_defaults_json() {
+    dev=$(detect_touchpad)
+    sens=$(opt_val "input:sensitivity" "float" "0.0")
+    accel=$(opt_val "input:accel_profile" "str" "adaptive")
+    case "$accel" in
+        adaptive|flat) ;;
+        *) accel="adaptive" ;;
+    esac
+    scroll=$(opt_val "input:touchpad:scroll_factor" "float" "0.3")
+    nat=$(opt_val "input:touchpad:natural_scroll" "bool" "true")
+    dwt=$(opt_val "input:touchpad:disable_while_typing" "bool" "true")
+    tap=$(opt_val "input:touchpad:tap-to-click" "bool" "true")
+    tnd=$(opt_val "input:touchpad:tap-and-drag" "bool" "true")
+    dlock=$(opt_val "input:touchpad:drag_lock" "int" "0")
+    d3fg=$(opt_val "input:touchpad:drag_3fg" "int" "0")
+    cf=$(opt_val "input:touchpad:clickfinger_behavior" "bool" "false")
+    tmap=$(opt_val "input:touchpad:tap_button_map" "str" "lrm")
+    case "$tmap" in
+        lrm|lmr) ;;
+        *) tmap="lrm" ;;
+    esac
+    mid=$(opt_val "input:touchpad:middle_button_emulation" "bool" "false")
+    sdist=$(opt_val "gestures:workspace_swipe_distance" "int" "700")
+    scanc=$(opt_val "gestures:workspace_swipe_cancel_ratio" "float" "0.15")
+    sinv=$(opt_val "gestures:workspace_swipe_invert" "bool" "true")
+    snew=$(opt_val "gestures:workspace_swipe_create_new" "bool" "true")
+    smin=$(opt_val "gestures:workspace_swipe_min_speed_to_force" "int" "5")
+
+    jq -n \
+        --arg dev "$dev" \
+        --argjson sens "$sens" \
+        --arg accel "$accel" \
+        --argjson tpOnly true \
+        --argjson scroll "$scroll" \
+        --argjson nat "$nat" \
+        --argjson dwt "$dwt" \
+        --argjson tap "$tap" \
+        --argjson tnd "$tnd" \
+        --argjson dlock "$dlock" \
+        --argjson d3fg "$d3fg" \
+        --argjson cf "$cf" \
+        --arg tmap "$tmap" \
+        --argjson mid "$mid" \
+        --argjson sdist "$sdist" \
+        --argjson scanc "$scanc" \
+        --argjson sinv "$sinv" \
+        --argjson snew "$snew" \
+        --argjson smin "$smin" \
+        '{
+            deviceName: $dev,
+            sensitivity: ($sens * 100 | round / 100),
+            accelProfile: $accel,
+            touchpadOnly: $tpOnly,
+            scrollFactor: ($scroll * 100 | round / 100),
+            naturalScroll: $nat,
+            disableWhileTyping: $dwt,
+            tapToClick: $tap,
+            tapAndDrag: $tnd,
+            dragLock: $dlock,
+            drag3fg: $d3fg,
+            clickfinger: $cf,
+            tapButtonMap: $tmap,
+            middleEmulation: $mid,
+            swipeDistance: $sdist,
+            swipeCancelRatio: ($scanc * 100 | round / 100),
+            swipeInvert: $sinv,
+            swipeCreateNew: $snew,
+            swipeMinSpeed: $smin
+        }'
+}
+
+write_and_apply() {
+    payload="$1"
+    do_reload="${2:-}"
+    mkdir -p "$CFG_DIR"
+    dev=$(detect_touchpad)
+    merged=$(printf '%s' "$payload" | jq --arg dev "$dev" '.deviceName = (if ($dev | length) > 0 then $dev else (.deviceName // "") end)')
+    tmp_json="$JSON_FILE.tmp.$$"
+    printf '%s\n' "$merged" > "$tmp_json"
+    mv "$tmp_json" "$JSON_FILE"
+
+    eval $(printf '%s' "$merged" | jq -r '
+        def b(d): if . == null then d else . end;
+        @sh "dev=\(.deviceName // "")",
+        @sh "sens=\(.sensitivity | b(0))",
+        @sh "accel=\(.accelProfile // "adaptive")",
+        @sh "tpOnly=\(.touchpadOnly | b(true))",
+        @sh "scroll=\(.scrollFactor | b(0.3))",
+        @sh "nat=\(.naturalScroll | b(true))",
+        @sh "dwt=\(.disableWhileTyping | b(true))",
+        @sh "tap=\(.tapToClick | b(true))",
+        @sh "tnd=\(.tapAndDrag | b(true))",
+        @sh "dlock=\(.dragLock | b(0))",
+        @sh "d3fg=\(.drag3fg | b(0))",
+        @sh "cf=\(.clickfinger | b(false))",
+        @sh "tmap=\(.tapButtonMap // "lrm")",
+        @sh "mid=\(.middleEmulation | b(false))",
+        @sh "sdist=\(.swipeDistance | b(700))",
+        @sh "scanc=\(.swipeCancelRatio | b(0.15))",
+        @sh "sinv=\(.swipeInvert | b(true))",
+        @sh "snew=\(.swipeCreateNew | b(true))",
+        @sh "smin=\(.swipeMinSpeed | b(5))"
+    ')
+
+    tmp_lua="$LUA_FILE.tmp.$$"
+    if [ "$tpOnly" = "true" ] && [ -n "$dev" ]; then
+        cat > "$tmp_lua" <<EOF
+-- Managed by Caelestia Nexus (Trackpad settings)
+hl.config({
+    input = {
+        touchpad = {
+EOF
+    else
+        cat > "$tmp_lua" <<EOF
+-- Managed by Caelestia Nexus (Trackpad settings)
+hl.config({
+    input = {
+        sensitivity = $sens,
+        accel_profile = "$accel",
+        touchpad = {
+EOF
+    fi
+
+    cat >> "$tmp_lua" <<EOF
+            natural_scroll = $nat,
+            disable_while_typing = $dwt,
+            scroll_factor = $scroll,
+            tap_to_click = $tap,
+            tap_and_drag = $tnd,
+            drag_lock = $dlock,
+            drag_3fg = $d3fg,
+            clickfinger_behavior = $cf,
+            tap_button_map = "$tmap",
+            middle_button_emulation = $mid,
+        },
+    },
+    gestures = {
+        workspace_swipe_distance = $sdist,
+        workspace_swipe_cancel_ratio = $scanc,
+        workspace_swipe_invert = $sinv,
+        workspace_swipe_create_new = $snew,
+        workspace_swipe_min_speed_to_force = $smin,
+    },
+})
+EOF
+
+    if [ -n "$dev" ]; then
+        cat >> "$tmp_lua" <<EOF
+
+hl.device({
+    name = "$dev",
+    sensitivity = $sens,
+    accel_profile = "$accel",
+})
+EOF
+    fi
+    mv "$tmp_lua" "$LUA_FILE"
+
+    # Live-apply immediately via hyprctl eval
+    if [ "$tpOnly" = "true" ] && [ -n "$dev" ]; then
+        eval_input="hl.config({ input = { sensitivity = 0, accel_profile = \"adaptive\", touchpad = { natural_scroll = $nat, disable_while_typing = $dwt, scroll_factor = $scroll, tap_to_click = $tap, tap_and_drag = $tnd, drag_lock = $dlock, drag_3fg = $d3fg, clickfinger_behavior = $cf, tap_button_map = \"$tmap\", middle_button_emulation = $mid } }, gestures = { workspace_swipe_distance = $sdist, workspace_swipe_cancel_ratio = $scanc, workspace_swipe_invert = $sinv, workspace_swipe_create_new = $snew, workspace_swipe_min_speed_to_force = $smin } })"
+    else
+        eval_input="hl.config({ input = { sensitivity = $sens, accel_profile = \"$accel\", touchpad = { natural_scroll = $nat, disable_while_typing = $dwt, scroll_factor = $scroll, tap_to_click = $tap, tap_and_drag = $tnd, drag_lock = $dlock, drag_3fg = $d3fg, clickfinger_behavior = $cf, tap_button_map = \"$tmap\", middle_button_emulation = $mid } }, gestures = { workspace_swipe_distance = $sdist, workspace_swipe_cancel_ratio = $scanc, workspace_swipe_invert = $sinv, workspace_swipe_create_new = $snew, workspace_swipe_min_speed_to_force = $smin } })"
+    fi
+    hyprctl eval "$eval_input" >/dev/null 2>&1 || true
+
+    if [ -n "$dev" ]; then
+        hyprctl eval "hl.device({ name = \"$dev\", sensitivity = $sens, accel_profile = \"$accel\" })" >/dev/null 2>&1 || true
+    fi
+    if [ "$do_reload" = "reload" ]; then
+        hyprctl reload >/dev/null 2>&1 || true
+    fi
+
+    printf '%s\n' "$merged"
+}
+
+cmd="${1:-read}"
+case "$cmd" in
+    read)
+        if [ -f "$JSON_FILE" ]; then
+            dev=$(detect_touchpad)
+            jq --arg dev "$dev" '.deviceName = (if ($dev | length) > 0 then $dev else (.deviceName // "") end)' "$JSON_FILE"
+        else
+            init_defaults_json
+        fi
+        ;;
+    apply)
+        arg_json="${2-}"
+        [ -n "$arg_json" ] || arg_json='{}'
+        write_and_apply "$arg_json" "${3:-}"
+        ;;
+    reset)
+        dev=$(detect_touchpad)
+        def_json=$(jq -n --arg dev "$dev" '{
+            deviceName: $dev,
+            sensitivity: 0.0,
+            accelProfile: "adaptive",
+            touchpadOnly: true,
+            scrollFactor: 0.3,
+            naturalScroll: true,
+            disableWhileTyping: true,
+            tapToClick: true,
+            tapAndDrag: true,
+            dragLock: 0,
+            drag3fg: 0,
+            clickfinger: false,
+            tapButtonMap: "lrm",
+            middleEmulation: false,
+            swipeDistance: 700,
+            swipeCancelRatio: 0.15,
+            swipeInvert: true,
+            swipeCreateNew: true,
+            swipeMinSpeed: 5
+        }')
+        write_and_apply "$def_json" "reload"
+        ;;
+    *)
+        echo "Usage: trackpad-ctl {read|apply <json>|reset}" >&2
+        exit 1
+        ;;
+esac
